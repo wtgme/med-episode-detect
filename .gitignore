@@ -17,7 +17,6 @@ results/*
 !results/viewer.html
 
 # IDE / tool settings
-.claude/
 
 # Python caches
 __pycache__/

@@ -6,7 +6,11 @@ patient's prescription history into discrete medication episodes, then
 identifies concurrent / transitional polypharmacy periods.
 
 Input : data/antipsychotic_prescriptions.csv  (one row per prescription)
-Output: results/episodes.csv
+        Required columns: patient_id, drug_name, date, dose, source_table.
+        Optional: dose_value_float + dose_unit (structured dose fallback),
+                  Depot (0 oral, 1 LAI; only needed for route_suffix).
+Output: results/episodes.csv              (one row per episode, with
+                                           confidence metrics)
         results/episodes_sequences.csv
         results/episodes_polypharmacy.csv
 """
@@ -17,6 +21,10 @@ import ruptures as rpt
 import pandas as pd
 import numpy as np
 from tqdm import tqdm
+
+
+DATA_FILE = 'data/antipsychotic_prescriptions.csv'
+RESULTS_DIR = 'results'
 
 
 # ---------------------------------------------------------------------------
@@ -32,32 +40,175 @@ CONFIG = {
 
     # Minimum number of prescriptions per episode segment (PELT min_size).
     'min_size': 2,
+
+    # PELT cost model ('rbf', 'l2', ...).
+    'kernel': 'rbf',
+
+    # Dose filter for rows outside the supplementary source.
+    #   True  → keep such a row only when a numeric dose was parsed.
+    #   False → keep every row.
+    # Supplementary rows are kept either way.
+    'require_dose': True,
+
+    # True → append the route from the `Depot` column (0 → "_Oral",
+    # 1 → "_LAI") so oral and long-acting injectable forms of one drug are
+    # segmented as different medications.
+    'route_suffix': False,
+
+    # Optional 'YYYY-MM-DD' bounds (inclusive whole days).  Records outside
+    # are dropped before segmentation, e.g. back-dated legacy notes or
+    # mis-parsed future dates such as 2100 that would extend an episode.
+    # Rows with an unparseable date are always dropped, bounds or not.
+    'date_from': None,
+    'date_to': None,
 }
+
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+# Supplementary source: rows lack a structured dose field, so they are exempt
+# from the dose filter and excluded from dose averaging.
+STRUCTURED_PREFIX = 'supplementary'
+
+# Every dose is reported in mg; each mass unit carries its factor to mg.
+# `dose_value_float` may hold a pack or tablet count ("14 Tablet" -> 14), so it
+# is only trusted as a dose when `dose_unit` is one of these.
+UNIT_TO_MG = {
+    'mg': 1.0, 'mgs': 1.0, 'milligram': 1.0, 'milligrams': 1.0,
+    'g': 1000.0, 'gm': 1000.0, 'gms': 1000.0, 'gram': 1000.0, 'grams': 1000.0,
+    'mcg': 0.001, 'mcgs': 0.001, 'microgram': 0.001, 'micrograms': 0.001,
+}
+
+# Free-text dose: a number followed by a word starting with m, n or g.  Same
+# match positions as the original r'(\d+\.?\d* *)[mng]'; the unit word is
+# captured only so g and mcg can be scaled to mg.  Words not in UNIT_TO_MG
+# ("ml", "nocte", ...) keep factor 1, as before.
+DOSE_PATTERN = r'(\d+\.?\d*) *([mng]\w*)'
+
+# Depot column -> route label used when route_suffix=True.
+ROUTE_LABELS = {0: 'Oral', 1: 'LAI'}
+
+# Brand names normalised to the generic drug name (after lower-casing).
+BRAND_TO_GENERIC = {'piportil': 'pipotiazine'}
+
+
+# Per-patient work reads this module-level frame instead of pickling a copy of
+# it with every task.  Set in __main__ and by _worker_init in each worker.
+aps = None
+
+
+# ---------------------------------------------------------------------------
+# Preprocessing helpers
+# ---------------------------------------------------------------------------
+def filter_dates(df, date_col, date_from=None, date_to=None):
+    """
+    Drop rows with an unparseable date (NaT), then rows outside
+    [date_from, date_to].  Both bounds are optional inclusive whole days, so
+    date_to='2024-12-31' keeps a record timed 2024-12-31 15:00.
+
+    NaT rows are always dropped: they sort to the end of each patient's
+    timeline and would otherwise become the last episode's end date.  They are
+    counted separately so the report does not pass them off as early or late
+    records.
+    """
+    dates = df[date_col]
+    no_date = dates.isna()
+    too_early = (dates < pd.Timestamp(date_from)) if date_from is not None else pd.Series(False, index=df.index)
+    too_late = (dates >= pd.Timestamp(date_to) + pd.Timedelta(days=1)) if date_to is not None else pd.Series(False, index=df.index)
+    drop = no_date | too_early | too_late
+    if drop.any():
+        print(f"date window {date_from or '-'} .. {date_to or '-'}: dropped "
+              f"{too_early.sum():,} earlier, {too_late.sum():,} later, "
+              f"{no_date.sum():,} unparseable-date rows; {(~drop).sum():,} kept")
+    return df[~drop]
+
+
+def parse_dose_mg(df):
+    """
+    Numeric dose in mg for every row, NaN where none can be trusted.
+
+    The `dose` string is parsed first ("600mg").  If `dose_value_float` and
+    `dose_unit` columns exist, a row with no parsed dose falls back to
+    `dose_value_float` when `dose_unit` names a mass unit.  g and mcg are
+    converted to mg.
+    """
+    m = df['dose'].astype(str).str.lower().str.extract(DOSE_PATTERN)
+    factor = m[1].map(UNIT_TO_MG).fillna(1.0)
+    dose_mg = pd.to_numeric(m[0], errors='coerce') * factor
+
+    if {'dose_value_float', 'dose_unit'} <= set(df.columns):
+        unit = df['dose_unit'].astype(str).str.lower().str.strip()
+        fallback = pd.to_numeric(df['dose_value_float'], errors='coerce') * unit.map(UNIT_TO_MG)
+        dose_mg = dose_mg.fillna(fallback)  # non-mass unit -> NaN factor -> stays NaN
+    return dose_mg
+
+
+def add_route_suffix(df, name_col, depot_col='Depot'):
+    """
+    Append _Oral / _LAI to `name_col` from the Depot flag (0 oral, 1 LAI).
+
+    Depot is coerced to a number first so "0"/"1" strings and 0.0/1.0 floats
+    map correctly.  Rows with any other value (blank, 2, ...) have no known
+    route; they are reported and dropped rather than left with a NaN name.
+    """
+    if depot_col not in df.columns:
+        raise ValueError(f"route_suffix=True needs a `{depot_col}` column (0 oral, 1 LAI)")
+    route = pd.to_numeric(df[depot_col], errors='coerce').map(ROUTE_LABELS)
+    bad = route.isna()
+    if bad.any():
+        print(f"  route suffix: dropped {bad.sum():,} rows with unrecognised {depot_col} "
+              f"values {sorted(df.loc[bad, depot_col].astype(str).unique())[:10]}")
+    df = df[~bad].copy()
+    df[name_col] = df[name_col] + '_' + route[~bad]
+    print(f"route suffix on: {df[name_col].nunique()} drug-route medications")
+    return df
 
 
 # ---------------------------------------------------------------------------
 # Load and preprocess antipsychotic prescription data
 # ---------------------------------------------------------------------------
-aps = pd.read_csv('data/antipsychotic_prescriptions.csv', low_memory=False)
+def load_data(data_file, require_dose=True, route_suffix=False, date_from=None, date_to=None):
+    """
+    Read the prescription CSV and apply preprocessing.  See CONFIG for the
+    meaning of each option.
 
-aps.columns = aps.columns.str.strip()
-aps['date'] = pd.to_datetime(aps['date'], errors='coerce')
-aps['drug_name'] = aps['drug_name'].str.lower().str.strip()
-print(aps['drug_name'].value_counts())
+    Returns:
+        The preprocessed DataFrame, sorted by (patient_id, date).
+    """
+    df = pd.read_csv(data_file, low_memory=False)
+    print(f"{data_file}: {len(df):,} rows")
 
-# Extract numeric dose value; keep rows with a parseable dose or from a
-# supplementary source whose rows lack a structured dose field.
-aps['dose_num'] = aps['dose'].str.lower().str.extract(r'(\d+\.?\d* *)[mng]')
-aps = aps[aps['dose_num'].notna() | aps['source_table'].str.startswith('supplementary')]
+    df.columns = df.columns.str.strip()  # Remove leading/trailing spaces from column names
+    df['date'] = pd.to_datetime(df['date'], errors='coerce')
+    df = filter_dates(df, 'date', date_from, date_to)
 
-aps['drug_name_raw'] = aps['drug_name']
+    df['drug_name'] = df['drug_name'].str.lower().str.strip().replace(BRAND_TO_GENERIC)
+    print(df['drug_name'].value_counts())
 
-# Retain only patients with more than 5 records (enough signal for change-point detection)
-pc = aps.groupby('patient_id').size().reset_index(name='count')
-aps = aps[aps['patient_id'].isin(pc[pc['count'] > 5]['patient_id'])]
-aps = aps.sort_values(['patient_id', 'date']).reset_index(drop=True)
+    # Numeric dose in mg — see parse_dose_mg().
+    df['dose_num'] = parse_dose_mg(df)
 
-print(aps.shape, aps['patient_id'].nunique())
+    # Keep rows with a parseable dose, or from the supplementary source whose
+    # rows lack a structured dose field.  na=False: a blank source_table is
+    # treated as non-supplementary, so it needs a dose like any other row.
+    is_structured = df['source_table'].str.startswith(STRUCTURED_PREFIX, na=False)
+    if require_dose:
+        df = df[is_structured | df['dose_num'].notna()]
+    print(f"dose filter {'on' if require_dose else 'off'}: {len(df):,} rows kept")
+
+    # Preserve the original drug name before any route suffix is appended.
+    df['drug_name_raw'] = df['drug_name']
+    if route_suffix:
+        df = add_route_suffix(df, 'drug_name')
+
+    # Retain only patients with more than 5 records (enough signal for change-point detection)
+    pc = df.groupby('patient_id').size().reset_index(name='count')
+    df = df[df['patient_id'].isin(pc[pc['count'] > 5]['patient_id'])]
+    df = df.sort_values(['patient_id', 'date']).reset_index(drop=True)
+
+    print(df.shape, df['patient_id'].nunique())
+    return df
 
 
 # ---------------------------------------------------------------------------
@@ -68,8 +219,9 @@ def detect_polypharmacy_periods(results, dg, exclude_augmentation=None):
     Detect polypharmacy periods around change points.
 
     Args:
-        results: List of medication episodes, each entry:
-                 [patient_id, order, medication, date, end_date, dose].
+        results: List of medication episodes, each entry starting with
+                 [patient_id, order, medication, date, end_date, dose]
+                 (the confidence metrics that follow are not used here).
         dg: DataFrame with columns ['drug_name', 'date'] for the
             current patient only.
         exclude_augmentation: Medications to exclude from polypharmacy
@@ -84,7 +236,7 @@ def detect_polypharmacy_periods(results, dg, exclude_augmentation=None):
     polypharmacy_periods = []
 
     for i, episode in enumerate(results):
-        patient_id, order, med, start, end, dose = episode
+        patient_id, order, med, start, end, dose = episode[:6]
 
         # Normalise to pandas Timestamp
         start = pd.Timestamp(start)
@@ -92,20 +244,23 @@ def detect_polypharmacy_periods(results, dg, exclude_augmentation=None):
 
         # ------------------------------------------------------------------
         # 1. Transition overlap: current med still mentioned after next starts
+        #
+        # Skipped (not `continue`d) when there is no real transition, so the
+        # concurrent-therapy check below still runs for this episode.
         # ------------------------------------------------------------------
+        is_transition = False
         if i + 1 < len(results):
             next_episode = results[i + 1]
             next_med = next_episode[2]
             next_start = pd.Timestamp(next_episode[3])
+            is_transition = (
+                # Not a real transition if the medication name is unchanged
+                med.lower() != next_med.lower()
+                # Ignore augmentation / side-effect management drugs
+                and not any(aug in next_med.lower() for aug in exclude_augmentation)
+            )
 
-            # Not a real transition if the medication name is unchanged
-            if med.lower() == next_med.lower():
-                continue
-
-            # Ignore augmentation / side-effect management drugs
-            if any(aug in next_med.lower() for aug in exclude_augmentation):
-                continue
-
+        if is_transition:
             transition_window = 14  # days either side of the change point
             window_start = end - pd.Timedelta(days=transition_window)
             window_end = next_start + pd.Timedelta(days=transition_window)
@@ -174,6 +329,54 @@ def detect_polypharmacy_periods(results, dg, exclude_augmentation=None):
 
 
 # ---------------------------------------------------------------------------
+# Episode confidence metrics
+# ---------------------------------------------------------------------------
+def episode_metrics(dg, cmed, start_date, end_date):
+    """
+    Confidence metrics for one detected episode.
+
+    All three are read straight off the patient's record timeline inside the
+    episode window, so each one can be checked by eye against the raw
+    prescription rows rather than being a score with weights baked into it.
+
+    Args:
+        dg: The patient's full timeline, columns ['drug_name', 'date'].
+        cmed: The episode's dominant medication.
+        start_date: Episode start, after the boundary date correction.
+        end_date: Episode end, after the boundary date correction.
+
+    Returns:
+        n_mentions: Mentions of `cmed` inside the window — how much evidence
+            the episode rests on.
+        purity: Fraction of all medication records in the window that are
+            `cmed` — whether the majority-vote label really dominated the
+            period, or only just won.  A single-mention episode scores 1.0, so
+            purity is only meaningful read alongside n_mentions.
+        max_gap_days: Longest interval between consecutive `cmed` mentions.
+            purity is computed over the records that exist and is blind to
+            their absence, so this is the only one of the three that shows an
+            episode is really two episodes either side of a hole (see the
+            medication-restart TODO below).  NaN when there are fewer than two
+            mentions to form a gap.
+    """
+    window = dg[(dg['date'] >= start_date) & (dg['date'] <= end_date)]
+    n_records = len(window)
+
+    mention_dates = window.loc[window['drug_name'] == cmed, 'date']
+    n_mentions = len(mention_dates)
+
+    purity = n_mentions / n_records if n_records else np.nan
+
+    if n_mentions >= 2:
+        gaps = mention_dates.sort_values().diff().dropna().dt.days
+        max_gap_days = float(gaps.max())
+    else:
+        max_gap_days = np.nan
+
+    return n_mentions, purity, max_gap_days
+
+
+# ---------------------------------------------------------------------------
 # Episode extraction via change-point detection
 # ---------------------------------------------------------------------------
 def medication_timelines_improved(patient_id, penalty=None, min_size=2, kernel='rbf'):
@@ -182,8 +385,8 @@ def medication_timelines_improved(patient_id, penalty=None, min_size=2, kernel='
     detection, then identify polypharmacy periods around each change point.
 
     dat includes all rows so the full prescription history feeds the
-    polypharmacy checks in dg.  Dose averaging uses dose_dat, which keeps
-    only rows with a reliable numeric dose.
+    polypharmacy checks in dg.  Dose averaging uses dose_dat, which drops the
+    supplementary source (no structured dose field).
 
     Args:
         patient_id: Patient identifier.
@@ -194,7 +397,10 @@ def medication_timelines_improved(patient_id, penalty=None, min_size=2, kernel='
         kernel: PELT kernel ('rbf', 'l2', etc.).
 
     Returns:
-        results: List of episodes [patient_id, order, medication, start, end, dose].
+        results: List of episodes
+                 [patient_id, order, medication, date, end_date, dose,
+                  n_mentions, purity, max_gap_days] — see episode_metrics()
+                 for the last three.
         med_seq: Ordered list of dominant medications across episodes.
         polypharmacy_periods: List of detected polypharmacy period dicts.
     """
@@ -209,12 +415,14 @@ def medication_timelines_improved(patient_id, penalty=None, min_size=2, kernel='
     dg = dat[['drug_name', 'date']].copy()
 
     # Assign integer codes ordered by first appearance date so the signal
-    # reflects the temporal order in which drugs were introduced
+    # reflects the temporal order in which drugs were introduced.
+    # dropna(): a missing drug name cannot be a category.
     first_appearances = dg.drop_duplicates(subset=['drug_name'], keep='first')
+    valid_categories = first_appearances['drug_name'].dropna().tolist()
     dg['drug_name'] = (
         dg['drug_name']
         .astype('category')
-        .cat.set_categories(first_appearances['drug_name'], ordered=True)
+        .cat.set_categories(valid_categories, ordered=True)
     )
     dg['drug_name_id'] = dg['drug_name'].cat.codes
 
@@ -234,11 +442,22 @@ def medication_timelines_improved(patient_id, penalty=None, min_size=2, kernel='
         pen = np.log(len(signal))
     else:
         pen = penalty
-    # predict() returns 1-based end indices; prepend 1 to serve as segment start
+    # predict() returns segment ends b_1 < ... < b_k = n; segment j is
+    # signal[b_{j-1}:b_j] (exclusive end, implicit b_0 = 0).  Prepending 1 and
+    # subtracting 1 below gives, for each episode:
+    #   seg_end_idx   = b_j - 1      -> the segment's OWN last record
+    #   seg_start_idx = b_{j-1} - 1  -> the PREVIOUS segment's last record
+    #                                   (0 for the first episode)
+    # So adjacent episodes share one record at the START.  The slice is taken
+    # inclusive of seg_end_idx so each episode keeps its own last record, and
+    # Case 1 of the boundary correction below moves the date off the shared
+    # record.
     breakpoints = [1] + algo.predict(pen=pen)
 
-    # Dose averaging uses only rows with a parseable numeric dose (excludes supplementary source)
-    dose_dat = dat[~dat['source_table'].str.startswith('supplementary')].copy()
+    # Dose averaging uses only rows with a parseable numeric dose (excludes
+    # supplementary source).  na=False keeps a blank source_table from
+    # breaking the mask.
+    dose_dat = dat[~dat['source_table'].str.startswith(STRUCTURED_PREFIX, na=False)].copy()
     dose_dat['dose_num'] = pd.to_numeric(dose_dat['dose_num'], errors='coerce')
 
     for i in range(len(breakpoints) - 1):
@@ -251,14 +470,14 @@ def medication_timelines_improved(patient_id, penalty=None, min_size=2, kernel='
 
         # Dominant medication in this segment (inclusive of boundary point)
         episode_meds = signal2[seg_start_idx:seg_end_idx + 1]
-        cmed = pd.value_counts(episode_meds).index[0]
+        cmed = pd.Series(episode_meds).value_counts().index[0]
 
         # ------------------------------------------------------------------
         # Boundary date correction
         #
-        # seg_end_idx is a shared boundary: its date is used as end_date but
-        # the prescription at that index may belong to the next drug.
-        # We shift:
+        # seg_start_idx is shared with the previous episode, so its date may
+        # belong to the outgoing drug; end_date may likewise land on a record
+        # of another drug.  We shift:
         #   date     → first mention of cmed in this segment  (Case 1)
         #   end_date → last  mention of cmed in this segment  (Case 2)
         # but ONLY when the gap contains no other medication records.
@@ -299,7 +518,12 @@ def medication_timelines_improved(patient_id, penalty=None, min_size=2, kernel='
             (dose_dat['date'] <= end_date)
         ]['dose_num'].mean()
 
-        results.append([patient_id, i, cmed, date, end_date, dose])
+        # Confidence metrics, computed on the corrected window so they
+        # describe the episode as it is finally reported.
+        n_mentions, purity, max_gap_days = episode_metrics(dg, cmed, date, end_date)
+
+        results.append([patient_id, i, cmed, date, end_date, dose,
+                        n_mentions, purity, max_gap_days])
         med_seq.append(cmed)
 
     polypharmacy_periods = detect_polypharmacy_periods(results, dg)
@@ -327,10 +551,10 @@ def _process_patient(args):
     Returns (patient_id, results, med_seq, polypharmacy_periods) on success, or
     (patient_id, None, error_string, None) on failure so the main process can log the error.
     """
-    patient_id, min_size, penalty = args
+    patient_id, penalty, min_size, kernel = args
     try:
         r, med_seq, poly = medication_timelines_improved(
-            patient_id, penalty=penalty, min_size=min_size
+            patient_id, penalty=penalty, min_size=min_size, kernel=kernel
         )
         return patient_id, r, med_seq, poly
     except Exception as e:
@@ -341,16 +565,26 @@ def _process_patient(args):
 # Run pipeline over all patients (parallel)
 # ---------------------------------------------------------------------------
 if __name__ == '__main__':
+    # Loaded here rather than at import time, so spawn-based platforms
+    # (Windows, macOS) do not re-read the CSV in every worker process.
+    aps = load_data(
+        DATA_FILE,
+        require_dose=CONFIG['require_dose'],
+        route_suffix=CONFIG['route_suffix'],
+        date_from=CONFIG['date_from'],
+        date_to=CONFIG['date_to'],
+    )
+
     patient_ids = aps['patient_id'].unique().tolist()
     args_list = [
-        (patient_id, CONFIG['min_size'], CONFIG['penalty'])
+        (patient_id, CONFIG['penalty'], CONFIG['min_size'], CONFIG['kernel'])
         for patient_id in patient_ids
     ]
 
     n_workers = max(1, os.cpu_count() - 1)  # leave one core free for the OS
     print(f"Processing {len(patient_ids)} patients using {n_workers} workers …")
 
-    os.makedirs('results', exist_ok=True)
+    os.makedirs(RESULTS_DIR, exist_ok=True)
 
     res, med_seqs, polys = [], {}, {}
 
@@ -370,20 +604,24 @@ if __name__ == '__main__':
                 med_seqs[patient_id] = med_seq
                 polys[patient_id] = poly
 
-    timelines = pd.DataFrame(res, columns=['patient_id', 'order', 'medication', 'date', 'end_date', 'dose'])
+    timelines = pd.DataFrame(res, columns=[
+        'patient_id', 'order', 'medication', 'date', 'end_date', 'dose',
+        'n_mentions', 'purity', 'max_gap_days',
+    ])
 
-    timelines.to_csv('results/episodes.csv', index=False)
+    timelines.to_csv(os.path.join(RESULTS_DIR, 'episodes.csv'), index=False)
 
     seq_rows = [
         {'patient_id': pid, 'order': i, 'medication': med}
         for pid, seq in med_seqs.items()
         for i, med in enumerate(seq)
     ]
-    pd.DataFrame(seq_rows).to_csv('results/episodes_sequences.csv', index=False)
+    pd.DataFrame(seq_rows).to_csv(os.path.join(RESULTS_DIR, 'episodes_sequences.csv'), index=False)
 
     poly_cols = ['patient_id', 'type', 'primary_med', 'secondary_med',
                  'period_start', 'period_end', 'overlap_days', 'secondary_mentions']
     poly_rows = [period for periods in polys.values() for period in periods]
-    pd.DataFrame(poly_rows, columns=poly_cols).to_csv('results/episodes_polypharmacy.csv', index=False)
+    pd.DataFrame(poly_rows, columns=poly_cols).to_csv(
+        os.path.join(RESULTS_DIR, 'episodes_polypharmacy.csv'), index=False)
 
     print("Done.")
