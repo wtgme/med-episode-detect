@@ -68,6 +68,11 @@ PRIMARY_SCOPE = SCOPES[0]
 # ---------------------------------------------------------------------------
 # Small helpers
 # ---------------------------------------------------------------------------
+def clean_col(name):
+    """Column name without surrounding spaces or a UTF-8 byte-order mark (Excel adds one)."""
+    return str(name).replace('\ufeff', '').strip()
+
+
 def norm_id(s):
     """Patient ids as clean strings, so '123', 123 and 123.0 all match."""
     return s.astype(str).str.strip().str.replace(r'\.0$', '', regex=True)
@@ -192,9 +197,9 @@ class DrugNormaliser:
 def load_input(path, keep_status=None, keep_tense=None):
     print(f"\nReading medication records: {path}")
     wanted = set(INPUT_COLS) | set(OPTIONAL_INPUT_COLS)
-    df = pd.read_csv(path, usecols=lambda c: c.strip() in wanted, dtype=str,
-                     keep_default_na=True, low_memory=False)
-    df.columns = df.columns.str.strip()
+    df = pd.read_csv(path, usecols=lambda c: clean_col(c) in wanted, dtype=str,
+                     keep_default_na=True, low_memory=False, encoding='utf-8-sig')
+    df.columns = [clean_col(c) for c in df.columns]
     missing = {'brcid', 'drug_same_name', 'start_date'} - set(df.columns)
     if missing:
         sys.exit(f"Input file is missing required columns: {sorted(missing)}")
@@ -229,9 +234,9 @@ def load_input(path, keep_status=None, keep_tense=None):
 
 def load_gold(path, dayfirst):
     print(f"\nReading human annotation: {path}")
-    g = pd.read_csv(path, sep=None, engine='python', dtype=str,
+    g = pd.read_csv(path, sep=None, engine='python', dtype=str, encoding='utf-8-sig',
                     na_values=NULL_TOKENS, keep_default_na=True)
-    cols = {c.strip().lower(): c for c in g.columns}
+    cols = {clean_col(c).lower(): c for c in g.columns}
     missing = [c for c in GOLD_COLS if c.lower() not in cols]
     if missing:
         sys.exit(f"Annotation file is missing columns {missing}; found {list(g.columns)}")
@@ -671,7 +676,8 @@ def main():
 
     overrides = None
     if args.drug_map:
-        dm = pd.read_csv(args.drug_map, dtype=str)
+        dm = pd.read_csv(args.drug_map, dtype=str, encoding='utf-8-sig')
+        dm.columns = [clean_col(c) for c in dm.columns]
         overrides = dict(zip(dm['raw_name'], dm['normalised']))
     NORMALISER = DrugNormaliser(overrides)
 
