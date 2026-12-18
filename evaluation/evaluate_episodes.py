@@ -20,12 +20,15 @@ Human annotation (--gold), one row per episode:
     brcid, DRUG_ORDER, DRUG, START_DATE, STOP_DATE   (NULL = unknown / ongoing)
 
 Only patients present in BOTH files are evaluated.
+
+All record preprocessing and episode detection is done by episode_pipe.py
+(load_data, run_detection, ...), and the timelines are drawn with
+visualize_plotly.make_patient_figure, so a change to the pipeline is picked up
+here without editing this file.  This script only adds what the pipeline does
+not have: reading the annotation, matching names and episodes, and scoring.
 """
 import argparse
-import io
 import json
-import multiprocessing
-import os
 import re
 import sys
 from pathlib import Path
@@ -34,12 +37,12 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import linear_sum_assignment
 from scipy.stats import spearmanr
-from tqdm import tqdm
 
 EVAL_DIR = Path(__file__).resolve().parent
 REPO_ROOT = EVAL_DIR.parent
 sys.path.insert(0, str(REPO_ROOT))
 import episode_pipe as ep  # noqa: E402  (the algorithm under evaluation)
+import visualize_plotly as vp  # noqa: E402  (the pipeline's timeline figures)
 
 DEFAULT_INPUT = '/home/jovyan/work/TRS/data/antipsychotics_with_snippets_20231004.csv'
 DEFAULT_GOLD = EVAL_DIR / 'FEPAPepisodedataJan23.csv'
@@ -60,7 +63,6 @@ NULL_TOKENS = ['NULL', 'null', 'Null', 'NONE', 'None', 'none', 'NaN', 'nan', 'NA
 
 SCOPES = ['common_window', 'all']   # first one is the headline scope
 PRIMARY_SCOPE = SCOPES[0]
-ROUTE_SUFFIX_RE = re.compile(r'_(oral|lai)$', re.IGNORECASE)
 
 
 # ---------------------------------------------------------------------------
@@ -71,9 +73,11 @@ def norm_id(s):
     return s.astype(str).str.strip().str.replace(r'\.0$', '', regex=True)
 
 
-def parse_dates(s, dayfirst, label):
+def parse_gold_dates(s, dayfirst, label):
     """
-    Parse a date column to day resolution.  Tries fast format inference first
+    Parse the ANNOTATION's dates (the pipeline never reads that file, so this
+    is evaluation-only; record dates are parsed by episode_pipe.parse_dates).
+    Day resolution.  Tries fast format inference first
     and falls back to per-element parsing if that leaves >1% unparsed, which
     happens when one file mixes formats (e.g. '2015-03-01' and '01/03/2015').
     """
@@ -158,8 +162,7 @@ class DrugNormaliser:
     def __call__(self, raw, side):
         if raw is None or (isinstance(raw, float) and np.isnan(raw)):
             return np.nan
-        s = re.sub(r'\s+', ' ', str(raw).lower().strip())
-        s = ROUTE_SUFFIX_RE.sub('', s)
+        s = re.sub(r'\s+', ' ', ep.strip_route_suffix(str(raw).strip()).lower())
         if s in self.overrides:
             out, how = self.overrides[s], 'override'
         elif s in self.surface:
@@ -186,7 +189,7 @@ class DrugNormaliser:
 # ---------------------------------------------------------------------------
 # Loading
 # ---------------------------------------------------------------------------
-def load_input(path, dayfirst, keep_status=None, keep_tense=None):
+def load_input(path, keep_status=None, keep_tense=None):
     print(f"\nReading medication records: {path}")
     wanted = set(INPUT_COLS) | set(OPTIONAL_INPUT_COLS)
     df = pd.read_csv(path, usecols=lambda c: c.strip() in wanted, dtype=str,
@@ -207,7 +210,15 @@ def load_input(path, dayfirst, keep_status=None, keep_tense=None):
                 print(f"  kept {col} in {sorted(keep_l)}: {len(df):,} of {before:,} rows")
 
     df['brcid'] = norm_id(df['brcid'])
-    df['start_date'] = parse_dates(df['start_date'], dayfirst, 'input start_date')
+    # Dates are left as text: episode_pipe.load_data() parses them itself.
+    # Show how the pipeline's parser reads them, as a check only.
+    raw = df['start_date']
+    parsed = ep.parse_dates(raw)
+    print(f"  start_date as parsed by episode_pipe.parse_dates(): {raw.notna().sum():,} non-empty, "
+          f"{(raw.notna() & parsed.isna()).sum():,} unparseable. Examples raw -> parsed:")
+    ex = pd.DataFrame({'raw': raw, 'parsed': parsed}).dropna().drop_duplicates('raw').head(4)
+    for _, r in ex.iterrows():
+        print(f"      {r['raw']!s:>22} -> {r['parsed']:%Y-%m-%d}")
     out = df.rename(columns=INPUT_COLS)
     for c in ('dose', 'source_table'):
         if c not in out.columns:
@@ -237,8 +248,8 @@ def load_gold(path, dayfirst):
         'drug_raw': g['DRUG'],
         'start_raw': g['START_DATE'],
         'stop_raw': g['STOP_DATE'],
-        'start': parse_dates(g['START_DATE'], dayfirst, 'gold START_DATE'),
-        'stop': parse_dates(g['STOP_DATE'], dayfirst, 'gold STOP_DATE'),
+        'start': parse_gold_dates(g['START_DATE'], dayfirst, 'gold START_DATE'),
+        'stop': parse_gold_dates(g['STOP_DATE'], dayfirst, 'gold STOP_DATE'),
     })
     out = out.sort_values(['patient_id', 'order', 'start'], na_position='last').reset_index(drop=True)
     print(f"  START_DATE missing: {out['start'].isna().sum():,}   "
@@ -295,21 +306,10 @@ def fill_gold_ends(gold, censor, null_stop_rule):
 # ---------------------------------------------------------------------------
 # Running the algorithm
 # ---------------------------------------------------------------------------
-def prepare_pipeline_input(records, args):
-    """
-    Feed the records through episode_pipe.load_data() exactly as the pipeline
-    would read its CSV (dose filter, route suffix, >5 records rule, sorting).
-    Patient ids are swapped for integer codes on the way in, so ids with
-    leading zeros survive the CSV round trip, and swapped back afterwards.
-    """
-    codes = {pid: i for i, pid in enumerate(sorted(records['patient_id'].unique()))}
-    tmp = records.assign(patient_id=records['patient_id'].map(codes),
-                         date=records['date'].dt.strftime('%Y-%m-%d'))
-    buf = io.StringIO()
-    tmp.to_csv(buf, index=False)
-    buf.seek(0)
+def run_pipeline_preprocessing(records, args):
+    """episode_pipe.load_data() on the common patients' records (as a DataFrame)."""
     print("\n--- episode_pipe.load_data() ---")
-    aps = ep.load_data(buf, require_dose=args.require_dose, route_suffix=args.route_suffix,
+    aps = ep.load_data(records, require_dose=args.require_dose, route_suffix=args.route_suffix,
                        date_from=args.date_from, date_to=args.date_to)
     print("--------------------------------")
     kept = len(aps) / max(len(records), 1)
@@ -317,49 +317,18 @@ def prepare_pipeline_input(records, args):
         print(f"  WARNING: only {kept:.0%} of record rows survive the pipeline's dose / >5-record "
               f"filters. If your `dose` strings have no unit (e.g. '10' not '10mg') or "
               f"`source_table` never starts with '{ep.STRUCTURED_PREFIX}', consider --no-require-dose.")
-    inv = {i: pid for pid, i in codes.items()}
-    return aps, inv
+    return aps
 
 
-def detect_episodes(aps, inv, penalty, min_size, kernel, workers):
-    ep.aps = aps
-    pids = aps['patient_id'].unique().tolist()
-    jobs = [(p, penalty, min_size, kernel) for p in pids]
-    rows, errors = [], []
-
-    def consume(it):
-        for pid, r, msg, _ in tqdm(it, total=len(jobs), desc=f"PELT {penalty_tag(penalty)}"):
-            if r is None:
-                errors.append((inv[pid], msg))
-            else:
-                rows.extend(r)
-
-    if workers <= 1:
-        consume(map(ep._process_patient, jobs))
-    else:
-        with multiprocessing.Pool(workers, initializer=ep._worker_init, initargs=(aps,)) as pool:
-            consume(pool.imap_unordered(ep._process_patient, jobs, chunksize=10))
-    if errors:
-        print(f"  {len(errors)} patients failed in the pipeline, e.g. {errors[:3]}")
-
-    pred = pd.DataFrame(rows, columns=['patient_id', 'order', 'medication', 'date', 'end_date', 'dose',
-                                       'n_mentions', 'purity', 'max_gap_days'])
-    pred['patient_id'] = pred['patient_id'].map(inv)
-    pred['start'] = pd.to_datetime(pred['date']).dt.normalize()
-    pred['end'] = pd.to_datetime(pred['end_date']).dt.normalize()
-    return pred.sort_values(['patient_id', 'order']).reset_index(drop=True)
-
-
-def merge_consecutive(pred):
-    """Optional post-processing: merge adjacent predicted episodes of the same drug."""
-    pred = pred.sort_values(['patient_id', 'order'])
-    run = (pred['drug'] != pred.groupby('patient_id')['drug'].shift()).cumsum()
-    out = pred.groupby(['patient_id', run], sort=False).agg(
-        order=('order', 'first'), medication=('medication', 'first'), drug=('drug', 'first'),
-        start=('start', 'min'), end=('end', 'max'), n_mentions=('n_mentions', 'sum'),
-    ).reset_index(level=0).reset_index(drop=True)
-    out['order'] = out.groupby('patient_id').cumcount()
-    return out
+def record_spans(records, args):
+    """
+    First and last usable record date per patient, before the dose and
+    >5-record filters (so patients the pipeline drops still have a span).
+    Uses the pipeline's own date parsing and date window.
+    """
+    d = records[['patient_id', 'date']].assign(date=ep.parse_dates(records['date']))
+    d = ep.filter_dates(d, 'date', args.date_from, args.date_to)
+    return d.groupby('patient_id')['date'].agg(r_lo='min', r_hi='max').apply(lambda c: c.dt.normalize())
 
 
 # ---------------------------------------------------------------------------
@@ -601,50 +570,53 @@ def per_drug_table(pairs):
 # ---------------------------------------------------------------------------
 # Timeline plots for error analysis
 # ---------------------------------------------------------------------------
-def plot_timelines(pids, gold, pred, aps, inv, path, title):
-    import plotly.express as px
+def plot_timelines(pids, gold, pred, polys, aps, path, title):
+    """
+    One figure per patient from visualize_plotly.make_patient_figure (records,
+    predicted episodes, polypharmacy), with the gold episodes drawn on top as
+    black dashed outlines on the matching drug row.
+    """
     import plotly.graph_objects as go
 
-    recs = aps[['patient_id', 'drug_name', 'date']].copy()
-    recs['patient_id'] = recs['patient_id'].map(inv)
-    drugs = sorted(set(gold['drug'].dropna()) | set(pred['drug'].dropna()))
-    palette = px.colors.qualitative.Dark24 + px.colors.qualitative.Light24
-    cmap = {d: palette[i % len(palette)] for i, d in enumerate(drugs)}
-
+    vp_aps = aps.assign(drug_label=aps['drug_name_raw'])[['patient_id', 'drug_label', 'date']]
     parts = [f"<html><head><meta charset='utf-8'><title>{title}</title></head><body>"
-             f"<h2>{title}</h2><p>Gold = human annotation (hover shows the raw STOP_DATE and how a NULL stop "
-             f"was filled). Predicted = episode_pipe output. Records = the medication mentions the "
-             f"algorithm saw, coloured by normalised drug.</p>"]
+             f"<h2>{title}</h2><p>Coloured boxes, dots and bands come from visualize_plotly "
+             f"(predicted episodes, records, polypharmacy). <b>Black dashed outlines are the human "
+             f"annotation</b>; hover the marker at an outline's start for the raw STOP_DATE and how a "
+             f"NULL stop was filled.</p>"]
     for k, pid in enumerate(pids):
+        fig, _ = vp.make_patient_figure(pid, vp_aps, pred, polys.get(pid, []))
         g = gold[(gold['patient_id'] == pid) & gold['dated']]
-        p = pred[pred['patient_id'] == pid]
-        bars = pd.concat([
-            pd.DataFrame({'row': 'Gold', 'drug': g['drug'], 'Start': g['start'],
-                          'Finish': g['end'] + pd.Timedelta(days=1),
-                          'info': 'order ' + g['order'].astype(str) + ' | raw: ' + g['drug_raw'].astype(str)
-                                  + ' | stop: ' + g['stop_raw'].astype(str) + ' (' + g['end_rule'] + ')'}),
-            pd.DataFrame({'row': 'Predicted', 'drug': p['drug'], 'Start': p['start'],
-                          'Finish': p['end'] + pd.Timedelta(days=1),
-                          'info': 'order ' + p['order'].astype(str) + ' | ' + p['medication'].astype(str)}),
-        ])
-        if bars.empty:
-            continue
-        fig = px.timeline(bars, x_start='Start', x_end='Finish', y='row', color='drug',
-                          color_discrete_map=cmap, hover_data=['info'])
-        r = recs[recs['patient_id'] == pid]
-        if len(r):
-            r = r.assign(drug=r['drug_name'].map(lambda x: NORMALISER(x, 'pred_plot')))
-            for d, rd in r.groupby('drug'):
-                fig.add_trace(go.Scatter(x=rd['date'], y=['Records'] * len(rd), mode='markers',
-                                         marker=dict(size=7, color=cmap.get(d, '#888'), symbol='line-ns-open'),
-                                         name=f"{d} (record)", legendgroup=d, showlegend=False,
-                                         hovertext=rd['drug_name'], hoverinfo='x+text'))
-        fig.update_yaxes(categoryorder='array', categoryarray=['Records', 'Predicted', 'Gold'], title=None)
-        fig.update_layout(title=f"patient {pid}", height=280, margin=dict(l=10, r=10, t=40, b=10))
+
+        # Drug rows in the figure, keyed by normalised drug name
+        ticks = list(fig.layout.yaxis.ticktext or [])
+        row_of = {}
+        for y, label in enumerate(ticks):
+            row_of.setdefault(NORMALISER(label, 'plot'), y)
+        for drug in g['drug'].fillna('?'):
+            if drug not in row_of:          # gold-only drug: add a row
+                row_of[drug] = len(ticks)
+                ticks.append(f"{str(drug).title()} (gold only)")
+
+        for _, e in g.iterrows():
+            y = row_of[e['drug'] if pd.notna(e['drug']) else '?']
+            fig.add_shape(type='rect', x0=e['start'], x1=e['end'] + pd.Timedelta(days=1),
+                          y0=y - 0.45, y1=y + 0.45, line=dict(color='black', width=2, dash='dash'),
+                          fillcolor='rgba(0,0,0,0)', layer='above')
+            fig.add_trace(go.Scatter(
+                x=[e['start']], y=[y + 0.45], mode='markers', showlegend=False,
+                marker=dict(symbol='triangle-down', size=10, color='black'),
+                hovertemplate=(f"<b>Gold #{e['order']:g}: {e['drug_raw']}</b><br>"
+                               f"{e['start']:%Y-%m-%d} – {e['end']:%Y-%m-%d}<br>"
+                               f"STOP_DATE: {e['stop_raw']} ({e['end_rule']})<extra></extra>")))
+        fig.add_trace(go.Scatter(x=[None], y=[None], mode='lines', name='Gold episode',
+                                 line=dict(color='black', width=2, dash='dash')))
+        fig.update_layout(yaxis=dict(tickvals=list(range(len(ticks))), ticktext=ticks),
+                          height=max(400, 80 + len(ticks) * 55))
         parts.append(fig.to_html(full_html=False, include_plotlyjs=(k == 0)))
     parts.append("</body></html>")
     Path(path).write_text('\n'.join(parts), encoding='utf-8')
-    NORMALISER.log = {k: v for k, v in NORMALISER.log.items() if k[0] != 'pred_plot'}
+    NORMALISER.log = {key: v for key, v in NORMALISER.log.items() if key[0] != 'plot'}
 
 
 # ---------------------------------------------------------------------------
@@ -672,19 +644,16 @@ def parse_args():
     a.add_argument('--keep-tense', nargs='*', help='keep only these `tense` values (default: all)')
     a.add_argument('--gold-dayfirst', action=argparse.BooleanOptionalAction, default=True,
                    help='parse ambiguous gold dates as DD/MM/YYYY (default on)')
-    a.add_argument('--input-dayfirst', action=argparse.BooleanOptionalAction, default=False,
-                   help='parse ambiguous input dates as DD/MM/YYYY (default off)')
     a.add_argument('--null-stop', choices=['next_start', 'censor'], default='next_start',
                    help='how a NULL STOP_DATE is filled for overlap metrics (see README)')
-    a.add_argument('--merge-consecutive', action='store_true',
-                   help='merge adjacent predicted episodes of the same drug before scoring')
     a.add_argument('--drug-map', help='optional CSV with columns raw_name,normalised to override name mapping')
     a.add_argument('--tolerances', nargs='+', type=int, default=[30, 90],
                    help='start-date tolerances in days for episode matching')
     a.add_argument('--bootstrap', type=int, default=1000, help='patient bootstrap resamples for CIs (0 = off)')
     a.add_argument('--plot-n', type=int, default=30, help='plot the N worst patients (0 = no plot)')
     a.add_argument('--plot-ids', nargs='*', help='also plot these brcids')
-    a.add_argument('--workers', type=int, default=max(1, (os.cpu_count() or 2) - 1))
+    a.add_argument('--workers', type=int, default=None,
+                   help='worker processes for episode_pipe.run_detection (default: cores - 1)')
     return a.parse_args()
 
 
@@ -708,8 +677,7 @@ def main():
 
     # ---- Load both sources and restrict to common patients ----------------
     gold = load_gold(args.gold, args.gold_dayfirst)
-    records = load_input(args.input, args.input_dayfirst, args.keep_status, args.keep_tense)
-    records = ep.filter_dates(records, 'date', args.date_from, args.date_to)
+    records = load_input(args.input, args.keep_status, args.keep_tense)
 
     common = sorted(set(gold['patient_id']) & set(records['patient_id']))
     only_gold = gold['patient_id'].nunique() - len(common)
@@ -723,30 +691,31 @@ def main():
     print(f"  common patients: {len(gold):,} gold episodes, {len(records):,} medication records")
 
     gold['drug'] = [NORMALISER(x, 'gold') for x in gold['drug_raw']]
-    rec_span = records.groupby('patient_id')['date'].agg(r_lo='min', r_hi='max')
+    rec_span = record_spans(records, args)
     gold = fill_gold_ends(gold, rec_span['r_hi'], args.null_stop)
     windows = common_windows(gold, rec_span)
     print(f"  {len(windows):,} patients have a period covered by both sources (common window)")
 
-    aps, inv = prepare_pipeline_input(records, args)
-    has_pred_input = {inv[c] for c in aps['patient_id'].unique()}
-    print(f"  {len(has_pred_input):,} of {len(common):,} common patients pass the pipeline's "
+    aps = run_pipeline_preprocessing(records, args)
+    print(f"  {aps['patient_id'].nunique():,} of {len(common):,} common patients pass the pipeline's "
           f"filters (others get no predicted episodes and score as all-missed)")
 
     run_cfg = dict(min_size=args.min_size, kernel=args.kernel, require_dose=args.require_dose,
                    route_suffix=args.route_suffix, date_from=args.date_from, date_to=args.date_to,
-                   null_stop=args.null_stop, merge_consecutive=args.merge_consecutive,
+                   null_stop=args.null_stop,
                    keep_status=args.keep_status, keep_tense=args.keep_tense)
     summaries = []
 
     for pen in penalties:
         tag = penalty_tag(pen)
         print(f"\n=== Running episode_pipe with penalty={tag} ===")
-        pred = detect_episodes(aps, inv, pen, args.min_size, args.kernel, args.workers)
+        pred, _, polys = ep.run_detection(aps, penalty=pen, min_size=args.min_size,
+                                          kernel=args.kernel, workers=args.workers)
+        pred = pred.sort_values(['patient_id', 'order']).reset_index(drop=True)
+        pred.to_csv(out / f'predicted_episodes_{tag}.csv', index=False)
+        pred['start'] = pd.to_datetime(pred['date']).dt.normalize()
+        pred['end'] = pd.to_datetime(pred['end_date']).dt.normalize()
         pred['drug'] = [NORMALISER(x, 'pred') for x in pred['medication']]
-        if args.merge_consecutive:
-            pred = merge_consecutive(pred)
-        pred.drop(columns=['date', 'end_date'], errors='ignore').to_csv(out / f'predicted_episodes_{tag}.csv', index=False)
         has_pred = set(pred['patient_id'])
 
         for scope in SCOPES:
@@ -776,7 +745,7 @@ def main():
                     worst = pp.sort_values(['ep_f1_overlap', 'n_gold_dated'], ascending=[True, False])
                     extra = norm_id(pd.Series(args.plot_ids or [], dtype=str)).tolist()
                     ids = list(dict.fromkeys(worst['patient_id'].head(args.plot_n).tolist() + extra))
-                    plot_timelines(ids, gold, pred, aps, inv, out / f'timelines_{tag}.html',
+                    plot_timelines(ids, gold, pred, polys, aps, out / f'timelines_{tag}.html',
                                    f"Gold vs predicted episodes ({tag}, lowest episode F1 first)")
 
     NORMALISER.report().to_csv(out / 'drug_name_mapping.csv', index=False)
