@@ -101,6 +101,14 @@ aps = None
 # ---------------------------------------------------------------------------
 # Preprocessing helpers
 # ---------------------------------------------------------------------------
+def parse_dates(dates):
+    """
+    Parse record dates the way the pipeline does: anything unparseable
+    becomes NaT (and is dropped later by filter_dates).
+    """
+    return pd.to_datetime(dates, errors='coerce')
+
+
 def filter_dates(df, date_col, date_from=None, date_to=None):
     """
     Drop rows with an unparseable date (NaT), then rows outside
@@ -165,22 +173,42 @@ def add_route_suffix(df, name_col, depot_col='Depot'):
     return df
 
 
+def strip_route_suffix(name):
+    """
+    Inverse of add_route_suffix: 'olanzapine_LAI' -> 'olanzapine'.
+    Names without a route suffix are returned unchanged.
+    """
+    for label in ROUTE_LABELS.values():
+        suffix = '_' + label
+        if isinstance(name, str) and name.lower().endswith(suffix.lower()):
+            return name[:-len(suffix)]
+    return name
+
+
 # ---------------------------------------------------------------------------
 # Load and preprocess antipsychotic prescription data
 # ---------------------------------------------------------------------------
 def load_data(data_file, require_dose=True, route_suffix=False, date_from=None, date_to=None):
     """
-    Read the prescription CSV and apply preprocessing.  See CONFIG for the
-    meaning of each option.
+    Read the prescription records and apply preprocessing.  See CONFIG for
+    the meaning of each option.
+
+    Args:
+        data_file: Path to the prescription CSV, or a DataFrame with the same
+            columns (used by evaluation code that reads its own input files).
 
     Returns:
         The preprocessed DataFrame, sorted by (patient_id, date).
     """
-    df = pd.read_csv(data_file, low_memory=False)
-    print(f"{data_file}: {len(df):,} rows")
+    if isinstance(data_file, pd.DataFrame):
+        df = data_file.copy()
+        print(f"input DataFrame: {len(df):,} rows")
+    else:
+        df = pd.read_csv(data_file, low_memory=False)
+        print(f"{data_file}: {len(df):,} rows")
 
     df.columns = df.columns.str.strip()  # Remove leading/trailing spaces from column names
-    df['date'] = pd.to_datetime(df['date'], errors='coerce')
+    df['date'] = parse_dates(df['date'])
     df = filter_dates(df, 'date', date_from, date_to)
 
     df['drug_name'] = df['drug_name'].str.lower().str.strip().replace(BRAND_TO_GENERIC)
@@ -564,6 +592,60 @@ def _process_patient(args):
 # ---------------------------------------------------------------------------
 # Run pipeline over all patients (parallel)
 # ---------------------------------------------------------------------------
+EPISODE_COLUMNS = ['patient_id', 'order', 'medication', 'date', 'end_date', 'dose',
+                   'n_mentions', 'purity', 'max_gap_days']
+
+
+def run_detection(aps_df, penalty=None, min_size=2, kernel='rbf', workers=None):
+    """
+    Detect episodes for every patient in `aps_df` (the output of load_data).
+
+    Args:
+        aps_df: Preprocessed prescription records.
+        penalty, min_size, kernel: See CONFIG.
+        workers: Worker processes; None leaves one core free for the OS,
+            1 runs in this process (no multiprocessing).
+
+    Returns:
+        timelines: DataFrame of episodes with EPISODE_COLUMNS.
+        med_seqs: {patient_id: ordered list of episode medications}.
+        polys: {patient_id: list of polypharmacy period dicts}.
+    """
+    global aps
+    aps = aps_df
+
+    patient_ids = aps['patient_id'].unique().tolist()
+    args_list = [(patient_id, penalty, min_size, kernel) for patient_id in patient_ids]
+
+    if workers is None:
+        workers = max(1, os.cpu_count() - 1)  # leave one core free for the OS
+    print(f"Processing {len(patient_ids)} patients using {workers} workers …")
+
+    res, med_seqs, polys = [], {}, {}
+
+    def collect(outputs):
+        for patient_id, r, med_seq, poly in tqdm(outputs, total=len(patient_ids)):
+            if r is None:
+                print(f"Error processing patient {patient_id}: {med_seq}")  # med_seq carries the error msg
+            elif r:
+                res.extend(r)
+                med_seqs[patient_id] = med_seq
+                polys[patient_id] = poly
+
+    if workers == 1:
+        collect(map(_process_patient, args_list))
+    else:
+        with multiprocessing.Pool(
+            processes=workers,
+            initializer=_worker_init,
+            initargs=(aps,),
+        ) as pool:
+            collect(pool.imap_unordered(_process_patient, args_list, chunksize=10))
+
+    timelines = pd.DataFrame(res, columns=EPISODE_COLUMNS)
+    return timelines, med_seqs, polys
+
+
 if __name__ == '__main__':
     # Loaded here rather than at import time, so spawn-based platforms
     # (Windows, macOS) do not re-read the CSV in every worker process.
@@ -575,39 +657,10 @@ if __name__ == '__main__':
         date_to=CONFIG['date_to'],
     )
 
-    patient_ids = aps['patient_id'].unique().tolist()
-    args_list = [
-        (patient_id, CONFIG['penalty'], CONFIG['min_size'], CONFIG['kernel'])
-        for patient_id in patient_ids
-    ]
-
-    n_workers = max(1, os.cpu_count() - 1)  # leave one core free for the OS
-    print(f"Processing {len(patient_ids)} patients using {n_workers} workers …")
-
     os.makedirs(RESULTS_DIR, exist_ok=True)
 
-    res, med_seqs, polys = [], {}, {}
-
-    with multiprocessing.Pool(
-        processes=n_workers,
-        initializer=_worker_init,
-        initargs=(aps,),
-    ) as pool:
-        for patient_id, r, med_seq, poly in tqdm(
-            pool.imap_unordered(_process_patient, args_list, chunksize=10),
-            total=len(patient_ids),
-        ):
-            if r is None:
-                print(f"Error processing patient {patient_id}: {med_seq}")  # med_seq carries the error msg
-            elif r:
-                res.extend(r)
-                med_seqs[patient_id] = med_seq
-                polys[patient_id] = poly
-
-    timelines = pd.DataFrame(res, columns=[
-        'patient_id', 'order', 'medication', 'date', 'end_date', 'dose',
-        'n_mentions', 'purity', 'max_gap_days',
-    ])
+    timelines, med_seqs, polys = run_detection(
+        aps, penalty=CONFIG['penalty'], min_size=CONFIG['min_size'], kernel=CONFIG['kernel'])
 
     timelines.to_csv(os.path.join(RESULTS_DIR, 'episodes.csv'), index=False)
 

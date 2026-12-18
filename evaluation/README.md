@@ -38,11 +38,33 @@ Useful options:
 | `--keep-status ... / --keep-tense ...` | keep all | e.g. `--keep-status positive`. The run prints the values found |
 | `--gold-dayfirst / --no-gold-dayfirst` | on | Reads ambiguous gold dates as DD/MM/YYYY. The run prints raw → parsed examples, so check them |
 | `--null-stop` | `next_start` | How a NULL `STOP_DATE` is filled for overlap metrics (see below) |
-| `--merge-consecutive` | off | Merges adjacent predicted episodes of the same drug before scoring |
 | `--drug-map map.csv` | — | Overrides name mapping (`raw_name,normalised`), e.g. for anything flagged `UNMAPPED` |
 | `--tolerances` | `30 90` | Start-date tolerances, in days |
 | `--plot-n`, `--plot-ids` | 30 | Timeline viewer of the worst patients, plus any brcids you name |
-| `--date-from / --date-to` | from CONFIG | Drops records outside the window, as the pipeline does |
+| `--date-from / --date-to` | from CONFIG | Passed to the pipeline's date window |
+
+## What comes from the pipeline
+
+The evaluation does not reimplement any pipeline step. It calls `episode_pipe.py` and `visualize_plotly.py`:
+
+| Step | Pipeline function |
+|---|---|
+| Record date parsing | `episode_pipe.parse_dates` |
+| Date window | `episode_pipe.filter_dates` |
+| Dose filter, route suffix, >5 records rule, sorting | `episode_pipe.load_data` (given a DataFrame) |
+| PELT segmentation, boundary correction, polypharmacy | `episode_pipe.run_detection` |
+| Removing `_Oral` / `_LAI` before comparing names | `episode_pipe.strip_route_suffix` |
+| Defaults for penalty, min_size, kernel and filters | `episode_pipe.CONFIG` |
+| Timeline figures | `visualize_plotly.make_patient_figure` |
+
+A change to any of these is picked up by the next evaluation run without editing
+`evaluate_episodes.py`. The evaluation adds only what the pipeline doesn't have:
+
+- reading the annotation file and its dates
+- normalising drug names on both sides
+- the comparison scopes
+- matching and scoring
+- drawing the gold episodes on top of the pipeline's figures
 
 ## How the comparison is set up
 
@@ -90,4 +112,4 @@ The 95% confidence intervals come from a patient-level bootstrap (`--bootstrap 1
 | `first_drug_confusion_<pen>.csv` | Gold first drug against predicted first drug |
 | `predicted_episodes_<pen>.csv` | Raw pipeline output for the common patients |
 | `drug_name_mapping.csv` | Every raw name and how it was normalised |
-| `timelines_<pen>.html` | Gold, predicted and raw records per patient (open in a browser; works offline) |
+| `timelines_<pen>.html` | The pipeline's per-patient figure with gold episodes as dashed outlines (open in a browser; works offline) |
