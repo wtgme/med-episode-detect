@@ -31,6 +31,7 @@ import argparse
 import json
 import re
 import sys
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -73,30 +74,68 @@ def norm_id(s):
     return s.astype(str).str.strip().str.replace(r'\.0$', '', regex=True)
 
 
+EXCEL_EPOCH = pd.Timestamp('1899-12-30')   # day 0 of Excel's 1900 date system
+TZ_SUFFIX = r'\s*(?:UTC|GMT|Z|[+-]\d{2}:?\d{2})$'
+ISO_LIKE = r'\d{4}-\d{1,2}-\d{1,2}'
+
+
+def _parse_text_dates(txt, dayfirst):
+    """Parse date strings; per-element fallback when one column mixes formats."""
+    if txt.empty:
+        return pd.Series(pd.NaT, index=txt.index, dtype='datetime64[ns]')
+    with warnings.catch_warnings():
+        # pandas warns about format inference / dayfirst; mixed formats are handled here.
+        warnings.simplefilter('ignore', UserWarning)
+        out = pd.to_datetime(txt, errors='coerce', dayfirst=dayfirst)
+        if out.isna().mean() > 0.01:
+            try:
+                out = pd.to_datetime(txt, errors='coerce', dayfirst=dayfirst, format='mixed')
+            except (TypeError, ValueError):   # pandas < 2 has no format='mixed'
+                out = pd.Series([pd.to_datetime(x, errors='coerce', dayfirst=dayfirst) for x in txt],
+                                index=txt.index)
+    return pd.Series(out, index=txt.index)
+
+
 def parse_gold_dates(s, dayfirst, label):
     """
     Parse the ANNOTATION's dates (the pipeline never reads that file, so this
     is evaluation-only; record dates are parsed by episode_pipe.parse_dates).
-    Day resolution.  Tries fast format inference first
-    and falls back to per-element parsing if that leaves >1% unparsed, which
-    happens when one file mixes formats (e.g. '2015-03-01' and '01/03/2015').
+    Returns time-zone-naive dates at day resolution.  Handles:
+      - plain numbers such as 40283: Excel serial dates (days since 1899-12-30)
+      - a trailing time zone ('2010-08-31 00:00:00 UTC'): dropped, keeping the
+        calendar date as written
+      - ISO dates (YYYY-MM-DD ...): read year-first whatever dayfirst says
+      - anything else (e.g. 31/08/2010): read with dayfirst
     """
-    raw = s.astype('object').where(s.notna(), None)
-    present = pd.Series(raw).notna()
-    out = pd.to_datetime(raw, errors='coerce', dayfirst=dayfirst)
-    if present.sum() and (out[present].isna().mean() > 0.01):
-        try:
-            out = pd.to_datetime(raw, errors='coerce', dayfirst=dayfirst, format='mixed')
-        except (TypeError, ValueError):   # pandas < 2 has no format='mixed'
-            out = pd.Series([pd.to_datetime(x, errors='coerce', dayfirst=dayfirst)
-                             for x in raw], index=s.index)
-    out = pd.Series(out, index=s.index).dt.normalize()
+    txt = s.astype('object').where(s.notna(), None)
+    txt = pd.Series(txt, index=s.index).dropna().astype(str).str.strip()
+    txt = txt[txt != '']
+    out = pd.Series(pd.NaT, index=s.index, dtype='datetime64[ns]')
+
+    is_num = txt.str.fullmatch(r'\d+(?:\.\d+)?')
+    serial = pd.to_numeric(txt[is_num], errors='coerce')
+    serial = serial[(serial >= 1) & (serial < 2958466)]   # Excel's valid range
+    out.loc[serial.index] = EXCEL_EPOCH + pd.to_timedelta(serial.round(), unit='D')
+
+    rest = txt[~is_num].str.replace(TZ_SUFFIX, '', regex=True)
+    iso = rest.str.match(ISO_LIKE)
+    for part, dfirst in ((rest[iso], False), (rest[~iso], dayfirst)):
+        parsed = _parse_text_dates(part, dfirst)
+        if len(parsed):
+            if getattr(parsed.dt, 'tz', None) is not None:
+                parsed = parsed.dt.tz_localize(None)
+            out.loc[parsed.index] = parsed.values
+    out = out.dt.normalize()
+
+    present = s.index.isin(txt.index)
     bad = present & out.isna()
+    kinds = (f"{len(serial):,} Excel serial, {int(iso.sum()):,} ISO, "
+             f"{int((~iso).sum()):,} other (dayfirst={dayfirst})")
+    print(f"  {label}: {present.sum():,} non-empty ({kinds}), {bad.sum():,} unparseable. "
+          f"Examples raw -> parsed:")
     examples = pd.DataFrame({'raw': s[present], 'parsed': out[present].dt.strftime('%Y-%m-%d')})
-    print(f"  {label}: {present.sum():,} non-empty, {bad.sum():,} unparseable "
-          f"(dayfirst={dayfirst}). Examples raw -> parsed:")
     for _, r in examples.drop_duplicates('raw').head(4).iterrows():
-        print(f"      {r['raw']!s:>22} -> {r['parsed']}")
+        print(f"      {r['raw']!s:>24} -> {r['parsed']}")
     if bad.any():
         print(f"      unparseable examples: {s[bad].drop_duplicates().head(5).tolist()}")
     return out
