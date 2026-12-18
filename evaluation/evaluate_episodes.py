@@ -264,7 +264,7 @@ def load_input(path, keep_status=None, keep_tense=None):
     for c in ('dose', 'source_table'):
         if c not in out.columns:
             out[c] = np.nan
-    keep_cols = [c for c in list(INPUT_COLS.values()) + OPTIONAL_INPUT_COLS + ['row_id'] if c in out.columns]
+    keep_cols = [c for c in list(INPUT_COLS.values()) + ['row_id'] if c in out.columns]
     return out[keep_cols]
 
 
@@ -611,7 +611,7 @@ def per_drug_table(pairs):
 # ---------------------------------------------------------------------------
 # Timeline plots for error analysis
 # ---------------------------------------------------------------------------
-def build_viewers(jobs, records, gold, windows, args, out):
+def build_viewers(jobs, records, gold, args, out):
     """
     Write one viewer page per penalty (evaluation/viewer.py).  The snippet text
     is read once, only for the patients shown.
@@ -627,10 +627,10 @@ def build_viewers(jobs, records, gold, windows, args, out):
     snippets = {} if args.no_snippets else viewer.read_snippets(
         args.input, rec['row_id'].tolist(), args.snippet_col, args.snippet_chars)
     for j in jobs:
-        P = viewer.build_payload(j['ids'], rec, gold, j['pred'], j['pairs'], j['pp'], windows, snippets)
-        sub = (f"pipeline penalty <b>{j['tag']}</b> · scored scope <b>{PRIMARY_SCOPE}</b> · "
-               f"{len(j['ids'])} patients, lowest episode F1 first · gold: {Path(args.gold).name}")
-        viewer.write_viewer(out / f"timelines_{j['tag']}.html", P, j['ids'],
+        payload = viewer.build_payload(j['ids'], rec, gold, j['pred'], snippets)
+        sub = (f"{len(j['ids'])} patients, lowest episode F1 first · pipeline penalty <b>{j['tag']}</b> · "
+               f"human annotation: {Path(args.gold).name}")
+        viewer.write_viewer(out / f"timelines_{j['tag']}.html", payload, j['ids'],
                             {'sub': sub, 'snippets': bool(snippets), 'tag': j['tag']})
 
 
@@ -769,9 +769,9 @@ def main():
                     extra = [i for i in norm_id(pd.Series(args.plot_ids or [], dtype=str)).tolist()
                              if i in set(common)]
                     ids = list(dict.fromkeys(worst['patient_id'].head(n).tolist() + extra))
-                    viewer_jobs.append(dict(tag=tag, ids=ids, pred=pred, pairs=pairs, pp=pp))
+                    viewer_jobs.append(dict(tag=tag, ids=ids, pred=pred))
 
-    build_viewers(viewer_jobs, records, gold, windows, args, out)
+    build_viewers(viewer_jobs, records, gold, args, out)
     NORMALISER.report().to_csv(out / 'drug_name_mapping.csv', index=False)
     summary = pd.DataFrame(summaries)
     summary.to_csv(out / 'summary.csv', index=False)

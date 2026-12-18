@@ -118,24 +118,17 @@ The 95% confidence intervals come from a patient-level bootstrap (`--bootstrap 1
 ## Viewer (`timelines_<pen>.html`)
 
 One page per penalty that opens in any browser and works offline. It shows one
-patient at a time, worst episode F1 first.
+patient at a time, lowest episode F1 first. Pick a patient from the menu or use
+Prev / Next.
 
-- **Patient bar.** Use the menu or arrow buttons, or the keys <kbd>n</kbd>/<kbd>p</kbd>. *Show* filters the
-  patients: first drug differs, gold episodes missed, pipeline episodes with no gold match,
-  number of episodes differs, or no pipeline episodes.
-- **Summary.** Episode F1, the first drug in each source, and both drug sequences.
 - **Timeline.** One row per drug.
-  - Dots are mentions: ✕ for status `stop`, ▲ for `start`, hollow if the pipeline never
-    used the row (dose filter or the >5 records rule).
-  - Boxes are pipeline episodes; a dashed border means no gold match.
-  - Red bars under the row are gold episodes; a dotted bar means the STOP_DATE was NULL
-    and the end was filled in.
-  - The shaded band is the scored period, and dotted lines mark the first and last record.
-  - Click a dot to open its snippet.
-- **Drug table.** Mentions, gold and pipeline episodes, and how many are matched, missed or
-  spurious. Click a row, or press <kbd>j</kbd>/<kbd>k</kbd>, to change drug.
-- **Compare panel.** The drug's gold and pipeline episodes side by side: match, IoU,
-  Δstart and Δend (pipeline minus gold, in days), and how each gold end was set.
-- **Snippets.** Every mention of the drug in date order, with the pipeline and gold
-  boundaries drawn between them. Silences of 180 days or more are called out, and the drug
-  and stop/start words are highlighted.
+  - Coloured boxes are pipeline episodes. Hover one for its mentions, purity and max gap;
+    values worth a second look are shown in red.
+  - A red dotted bar marks the largest mention gap inside a pipeline episode, when it is
+    longer than 365 days.
+  - Red vertical lines are the human-annotated episode boundaries, on that drug's row. An
+    end line appears only where `STOP_DATE` was recorded.
+  - Dots are mentions; click one to jump to its snippet.
+- **Episodes.** The pipeline and human-annotated episodes, listed.
+- **Mentions.** Every mention in date order with its snippet, with the drug name
+  highlighted. Filter by drug.
