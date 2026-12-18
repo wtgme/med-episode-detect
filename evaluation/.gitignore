@@ -1,0 +1,6 @@
+# Private patient data and results stay local.
+# Ignore everything in evaluation/ except the evaluation code and docs.
+*
+!.gitignore
+!evaluate_episodes.py
+!README.md

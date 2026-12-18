@@ -1,0 +1,93 @@
+# Evaluation against human-annotated episodes
+
+Only the code is tracked here: `evaluate_episodes.py`, this README and `.gitignore`.
+`evaluation/.gitignore` ignores everything else in the folder, so the annotation file you
+put here and everything written to `results/` stay out of git.
+Check with `git status` before committing: no data or results files should be listed.
+
+## Files
+
+| Path | What |
+|---|---|
+| `evaluate_episodes.py` | Runs `episode_pipe.py` on the medication records and scores it against the annotation |
+| `FEPAPepisodedataJan23.csv` | Human annotation (you add it): `brcid, DRUG_ORDER, DRUG, START_DATE, STOP_DATE` |
+| `results/` | Everything the script writes |
+
+Medication records are read from
+`/home/jovyan/work/TRS/data/antipsychotics_with_snippets_20231004.csv` (`--input` to change).
+Only `brcid, drug_same_name, start_date, dose, source_table, Depot, status, tense` are read;
+`snippet` is never loaded.
+
+## Run
+
+From the repository root:
+
+```bash
+pip install -r requirements.txt scipy
+python evaluation/evaluate_episodes.py                         # pipeline CONFIG as in episode_pipe.py
+python evaluation/evaluate_episodes.py --penalties none 3 5 7 10 15   # penalty sweep
+```
+
+Useful options:
+
+| Option | Default | Use |
+|---|---|---|
+| `--penalties` | `config` | `config`, `none` (adaptive log n) or numbers; one column per value in the report |
+| `--require-dose / --no-require-dose` | from CONFIG (on) | The pipeline drops rows whose `dose` has no number followed by a unit (mg, g, ...), unless `source_table` starts with `supplementary`. The script warns if this drops more than half the rows |
+| `--route-suffix` | off | Split oral and LAI forms using `Depot`; the suffix is removed again before comparing with the gold labels |
+| `--keep-status ... / --keep-tense ...` | keep all | e.g. `--keep-status positive`. The run prints the values found |
+| `--gold-dayfirst / --no-gold-dayfirst` | on | Reads ambiguous gold dates as DD/MM/YYYY. The run prints raw → parsed examples, so check them |
+| `--null-stop` | `next_start` | How a NULL `STOP_DATE` is filled for overlap metrics (see below) |
+| `--merge-consecutive` | off | Merges adjacent predicted episodes of the same drug before scoring |
+| `--drug-map map.csv` | — | Overrides name mapping (`raw_name,normalised`), e.g. for anything flagged `UNMAPPED` |
+| `--tolerances` | `30 90` | Start-date tolerances, in days |
+| `--plot-n`, `--plot-ids` | 30 | Timeline viewer of the worst patients, plus any brcids you name |
+| `--date-from / --date-to` | from CONFIG | Drops records outside the window, as the pipeline does |
+
+## How the comparison is set up
+
+1. **Patients.** Only brcids present in both files are kept. If a common patient has five or
+   fewer records after the pipeline's filters, the pipeline makes no episodes for them, so all
+   their gold episodes count as missed. Every metric is also reported in `summary.csv` for the
+   subset `with_prediction`.
+2. **Drug names.** Gold `DRUG` and the predicted medication go through the same normaliser,
+   built from the repository's `antipsychotics_lookup.json`. It handles brand names, case and
+   extra text such as "Olanzapine 10mg". Review `results/drug_name_mapping.csv` for `UNMAPPED`
+   and `MULTIPLE` rows. The pipeline itself still runs on the raw `drug_same_name`.
+3. **NULL dates.** A gold episode with a NULL `START_DATE` counts only in the sequence metrics.
+   A NULL `STOP_DATE` is filled only for the overlap metrics. With `next_start`, it becomes the
+   day before the next annotated episode starts, if a later one exists. Otherwise it becomes
+   the patient's last medication record, as an ongoing episode censored at the end of the data.
+   With `censor`, it always becomes the last record. End-date errors use known stops only.
+4. **Scopes.** The two files were selected differently, so they can cover different years.
+   - `common_window` (the headline): each patient's episodes are clipped to the period that
+     both sources cover: from the later of the first record and the first gold start, to the
+     earlier of the last record and the last gold end.
+   - `all`: no clipping.
+
+## Metrics
+
+| Group | Metric | Meaning |
+|---|---|---|
+| Counts | exact, ±1, MAE, bias, Spearman | Number of episodes per patient, predicted against gold |
+| First episode | first drug accuracy; start difference | The first-line antipsychotic and when it started |
+| Sequence | exact match; normalised edit distance | Ordered drug sequence after merging consecutive repeats |
+| Episodes | P / R / F1 | One-to-one matching (Hungarian algorithm) of gold and predicted episodes **of the same drug** under each criterion: any overlap, IoU ≥ 0.5, start within ±30 / ±90 days. Pooled over all patients |
+| Dates | start and end differences | Predicted minus gold, in days, for overlap-matched pairs (median, IQR) |
+| Days | day-level F1; drug-set agreement | Each patient-day × drug is scored as true positive, false positive or false negative. Agreement is the share of days where both sources name exactly the same drugs |
+
+The 95% confidence intervals come from a patient-level bootstrap (`--bootstrap 1000`).
+
+## Outputs (`results/`)
+
+| File | Content |
+|---|---|
+| `report.txt` | The printed summary table, one column per penalty |
+| `summary.csv` | Every metric × penalty × scope × patient subset |
+| `per_patient_<pen>_<scope>.csv` | Per-patient counts, sequences and scores; sort by `ep_f1_overlap` for error analysis |
+| `episode_pairs_<pen>_<scope>.csv` | Every gold and predicted episode: `matched` / `missed` / `spurious` / `gold_undated` |
+| `per_drug_<pen>.csv` | Episode precision, recall and F1 per drug |
+| `first_drug_confusion_<pen>.csv` | Gold first drug against predicted first drug |
+| `predicted_episodes_<pen>.csv` | Raw pipeline output for the common patients |
+| `drug_name_mapping.csv` | Every raw name and how it was normalised |
+| `timelines_<pen>.html` | Gold, predicted and raw records per patient (open in a browser; works offline) |
