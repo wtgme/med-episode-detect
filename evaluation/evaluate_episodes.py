@@ -23,9 +23,10 @@ Only patients present in BOTH files are evaluated.
 
 All record preprocessing and episode detection is done by episode_pipe.py
 (load_data, run_detection, ...), and the timelines are drawn with
-visualize_plotly.make_patient_figure, so a change to the pipeline is picked up
-here without editing this file.  This script only adds what the pipeline does
-not have: reading the annotation, matching names and episodes, and scoring.
+so a change to the pipeline is picked up here without editing this file.
+This script only adds what the pipeline does not have: reading the annotation,
+matching names and episodes, scoring, and the gold-vs-pipeline viewer
+(evaluation/viewer.py).
 """
 import argparse
 import json
@@ -43,7 +44,7 @@ EVAL_DIR = Path(__file__).resolve().parent
 REPO_ROOT = EVAL_DIR.parent
 sys.path.insert(0, str(REPO_ROOT))
 import episode_pipe as ep  # noqa: E402  (the algorithm under evaluation)
-import visualize_plotly as vp  # noqa: E402  (the pipeline's timeline figures)
+import viewer  # noqa: E402  (evaluation/viewer.py: the gold-vs-pipeline timeline page)
 
 DEFAULT_INPUT = '/home/jovyan/work/TRS/data/antipsychotics_with_snippets_20231004.csv'
 DEFAULT_GOLD = EVAL_DIR / 'FEPAPepisodedataJan23.csv'
@@ -234,6 +235,7 @@ def load_input(path, keep_status=None, keep_tense=None):
     df = pd.read_csv(path, usecols=lambda c: c.strip() in wanted, dtype=str,
                      keep_default_na=True, low_memory=False)
     df.columns = df.columns.str.strip()
+    df['row_id'] = df.index          # row number in the file: links a record to its snippet
     missing = {'brcid', 'drug_same_name', 'start_date'} - set(df.columns)
     if missing:
         sys.exit(f"Input file is missing required columns: {sorted(missing)}")
@@ -262,7 +264,7 @@ def load_input(path, keep_status=None, keep_tense=None):
     for c in ('dose', 'source_table'):
         if c not in out.columns:
             out[c] = np.nan
-    keep_cols = [c for c in INPUT_COLS.values() if c in out.columns]
+    keep_cols = [c for c in list(INPUT_COLS.values()) + OPTIONAL_INPUT_COLS + ['row_id'] if c in out.columns]
     return out[keep_cols]
 
 
@@ -609,53 +611,27 @@ def per_drug_table(pairs):
 # ---------------------------------------------------------------------------
 # Timeline plots for error analysis
 # ---------------------------------------------------------------------------
-def plot_timelines(pids, gold, pred, polys, aps, path, title):
+def build_viewers(jobs, records, gold, windows, args, out):
     """
-    One figure per patient from visualize_plotly.make_patient_figure (records,
-    predicted episodes, polypharmacy), with the gold episodes drawn on top as
-    black dashed outlines on the matching drug row.
+    Write one viewer page per penalty (evaluation/viewer.py).  The snippet text
+    is read once, only for the patients shown.
     """
-    import plotly.graph_objects as go
-
-    vp_aps = aps.assign(drug_label=aps['drug_name_raw'])[['patient_id', 'drug_label', 'date']]
-    parts = [f"<html><head><meta charset='utf-8'><title>{title}</title></head><body>"
-             f"<h2>{title}</h2><p>Coloured boxes, dots and bands come from visualize_plotly "
-             f"(predicted episodes, records, polypharmacy). <b>Black dashed outlines are the human "
-             f"annotation</b>; hover the marker at an outline's start for the raw STOP_DATE and how a "
-             f"NULL stop was filled.</p>"]
-    for k, pid in enumerate(pids):
-        fig, _ = vp.make_patient_figure(pid, vp_aps, pred, polys.get(pid, []))
-        g = gold[(gold['patient_id'] == pid) & gold['dated']]
-
-        # Drug rows in the figure, keyed by normalised drug name
-        ticks = list(fig.layout.yaxis.ticktext or [])
-        row_of = {}
-        for y, label in enumerate(ticks):
-            row_of.setdefault(NORMALISER(label, 'plot'), y)
-        for drug in g['drug'].fillna('?'):
-            if drug not in row_of:          # gold-only drug: add a row
-                row_of[drug] = len(ticks)
-                ticks.append(f"{str(drug).title()} (gold only)")
-
-        for _, e in g.iterrows():
-            y = row_of[e['drug'] if pd.notna(e['drug']) else '?']
-            fig.add_shape(type='rect', x0=e['start'], x1=e['end'] + pd.Timedelta(days=1),
-                          y0=y - 0.45, y1=y + 0.45, line=dict(color='black', width=2, dash='dash'),
-                          fillcolor='rgba(0,0,0,0)', layer='above')
-            fig.add_trace(go.Scatter(
-                x=[e['start']], y=[y + 0.45], mode='markers', showlegend=False,
-                marker=dict(symbol='triangle-down', size=10, color='black'),
-                hovertemplate=(f"<b>Gold #{e['order']:g}: {e['drug_raw']}</b><br>"
-                               f"{e['start']:%Y-%m-%d} – {e['end']:%Y-%m-%d}<br>"
-                               f"STOP_DATE: {e['stop_raw']} ({e['end_rule']})<extra></extra>")))
-        fig.add_trace(go.Scatter(x=[None], y=[None], mode='lines', name='Gold episode',
-                                 line=dict(color='black', width=2, dash='dash')))
-        fig.update_layout(yaxis=dict(tickvals=list(range(len(ticks))), ticktext=ticks),
-                          height=max(400, 80 + len(ticks) * 55))
-        parts.append(fig.to_html(full_html=False, include_plotlyjs=(k == 0)))
-    parts.append("</body></html>")
-    Path(path).write_text('\n'.join(parts), encoding='utf-8')
-    NORMALISER.log = {key: v for key, v in NORMALISER.log.items() if key[0] != 'plot'}
+    if not jobs:
+        return
+    ids = sorted({pid for j in jobs for pid in j['ids']})
+    rec = records[records['patient_id'].isin(ids)].copy()
+    rec['date'] = ep.parse_dates(rec['date']).dt.normalize()
+    names = {v: NORMALISER(v, 'records') for v in rec['drug_name'].dropna().unique()}
+    rec['drug'] = rec['drug_name'].map(names)
+    print(f"\nBuilding the viewer for {len(ids):,} patients ...")
+    snippets = {} if args.no_snippets else viewer.read_snippets(
+        args.input, rec['row_id'].tolist(), args.snippet_col, args.snippet_chars)
+    for j in jobs:
+        P = viewer.build_payload(j['ids'], rec, gold, j['pred'], j['pairs'], j['pp'], windows, snippets)
+        sub = (f"pipeline penalty <b>{j['tag']}</b> · scored scope <b>{PRIMARY_SCOPE}</b> · "
+               f"{len(j['ids'])} patients, lowest episode F1 first · gold: {Path(args.gold).name}")
+        viewer.write_viewer(out / f"timelines_{j['tag']}.html", P, j['ids'],
+                            {'sub': sub, 'snippets': bool(snippets), 'tag': j['tag']})
 
 
 # ---------------------------------------------------------------------------
@@ -689,8 +665,14 @@ def parse_args():
     a.add_argument('--tolerances', nargs='+', type=int, default=[30, 90],
                    help='start-date tolerances in days for episode matching')
     a.add_argument('--bootstrap', type=int, default=1000, help='patient bootstrap resamples for CIs (0 = off)')
-    a.add_argument('--plot-n', type=int, default=30, help='plot the N worst patients (0 = no plot)')
-    a.add_argument('--plot-ids', nargs='*', help='also plot these brcids')
+    a.add_argument('--plot-n', type=int, default=50,
+                   help='viewer: the N patients with the lowest episode F1 (0 = no viewer)')
+    a.add_argument('--plot-ids', nargs='*', help='viewer: also these brcids')
+    a.add_argument('--plot-all', action='store_true',
+                   help='viewer: every scored patient (large page; consider --no-snippets)')
+    a.add_argument('--no-snippets', action='store_true', help='viewer: leave the snippet text out')
+    a.add_argument('--snippet-col', default='snippet', help='viewer: column holding the snippet text')
+    a.add_argument('--snippet-chars', type=int, default=1500, help='viewer: characters kept per snippet')
     a.add_argument('--workers', type=int, default=None,
                    help='worker processes for episode_pipe.run_detection (default: cores - 1)')
     return a.parse_args()
@@ -736,6 +718,7 @@ def main():
     print(f"  {len(windows):,} patients have a period covered by both sources (common window)")
 
     aps = run_pipeline_preprocessing(records, args)
+    records['used'] = records['row_id'].isin(set(aps['row_id']))
     print(f"  {aps['patient_id'].nunique():,} of {len(common):,} common patients pass the pipeline's "
           f"filters (others get no predicted episodes and score as all-missed)")
 
@@ -743,12 +726,12 @@ def main():
                    route_suffix=args.route_suffix, date_from=args.date_from, date_to=args.date_to,
                    null_stop=args.null_stop,
                    keep_status=args.keep_status, keep_tense=args.keep_tense)
-    summaries = []
+    summaries, viewer_jobs = [], []
 
     for pen in penalties:
         tag = penalty_tag(pen)
         print(f"\n=== Running episode_pipe with penalty={tag} ===")
-        pred, _, polys = ep.run_detection(aps, penalty=pen, min_size=args.min_size,
+        pred, _, _ = ep.run_detection(aps, penalty=pen, min_size=args.min_size,
                                           kernel=args.kernel, workers=args.workers)
         pred = pred.sort_values(['patient_id', 'order']).reset_index(drop=True)
         pred.to_csv(out / f'predicted_episodes_{tag}.csv', index=False)
@@ -780,13 +763,15 @@ def main():
                 pd.crosstab(pp['first_drug_gold'].fillna('-'), pp['first_drug_pred'].fillna('(none)'),
                             rownames=['gold_first'], colnames=['pred_first']).to_csv(
                     out / f'first_drug_confusion_{tag}.csv')
-                if args.plot_n or args.plot_ids:
+                if args.plot_n or args.plot_ids or args.plot_all:
                     worst = pp.sort_values(['ep_f1_overlap', 'n_gold_dated'], ascending=[True, False])
-                    extra = norm_id(pd.Series(args.plot_ids or [], dtype=str)).tolist()
-                    ids = list(dict.fromkeys(worst['patient_id'].head(args.plot_n).tolist() + extra))
-                    plot_timelines(ids, gold, pred, polys, aps, out / f'timelines_{tag}.html',
-                                   f"Gold vs predicted episodes ({tag}, lowest episode F1 first)")
+                    n = len(worst) if args.plot_all else args.plot_n
+                    extra = [i for i in norm_id(pd.Series(args.plot_ids or [], dtype=str)).tolist()
+                             if i in set(common)]
+                    ids = list(dict.fromkeys(worst['patient_id'].head(n).tolist() + extra))
+                    viewer_jobs.append(dict(tag=tag, ids=ids, pred=pred, pairs=pairs, pp=pp))
 
+    build_viewers(viewer_jobs, records, gold, windows, args, out)
     NORMALISER.report().to_csv(out / 'drug_name_mapping.csv', index=False)
     summary = pd.DataFrame(summaries)
     summary.to_csv(out / 'summary.csv', index=False)

@@ -1,6 +1,6 @@
 # Evaluation against human-annotated episodes
 
-Only the code is tracked here: `evaluate_episodes.py`, this README and `.gitignore`.
+Only the code is tracked here: `evaluate_episodes.py`, `viewer.py`, this README and `.gitignore`.
 `evaluation/.gitignore` ignores everything else in the folder, so the annotation file you
 put here and everything written to `results/` stay out of git.
 Check with `git status` before committing: no data or results files should be listed.
@@ -10,13 +10,14 @@ Check with `git status` before committing: no data or results files should be li
 | Path | What |
 |---|---|
 | `evaluate_episodes.py` | Runs `episode_pipe.py` on the medication records and scores it against the annotation |
+| `viewer.py` | Writes the gold-vs-pipeline timeline page (called by `evaluate_episodes.py`) |
 | `FEPAPepisodedataJan23.csv` | Human annotation (you add it): `brcid, DRUG_ORDER, DRUG, START_DATE, STOP_DATE` |
 | `results/` | Everything the script writes |
 
 Medication records are read from
 `/home/jovyan/work/TRS/data/antipsychotics_with_snippets_20231004.csv` (`--input` to change).
 Only `brcid, drug_same_name, start_date, dose, source_table, Depot, status, tense` are read;
-`snippet` is never loaded.
+`snippet` is read only for the patients shown in the viewer (`--no-snippets` to skip it).
 
 ## Run
 
@@ -40,12 +41,13 @@ Useful options:
 | `--null-stop` | `next_start` | How a NULL `STOP_DATE` is filled for overlap metrics (see below) |
 | `--drug-map map.csv` | — | Overrides name mapping (`raw_name,normalised`), e.g. for anything flagged `UNMAPPED` |
 | `--tolerances` | `30 90` | Start-date tolerances, in days |
-| `--plot-n`, `--plot-ids` | 30 | Timeline viewer of the worst patients, plus any brcids you name |
+| `--plot-n`, `--plot-ids`, `--plot-all` | 50 | Patients in the viewer: the N with the lowest episode F1, plus any brcids you name, or every scored patient |
+| `--no-snippets`, `--snippet-col`, `--snippet-chars` | `snippet`, 1500 | Snippet text in the viewer |
 | `--date-from / --date-to` | from CONFIG | Passed to the pipeline's date window |
 
 ## What comes from the pipeline
 
-The evaluation does not reimplement any pipeline step. It calls `episode_pipe.py` and `visualize_plotly.py`:
+The evaluation does not reimplement any pipeline step. It calls `episode_pipe.py`:
 
 | Step | Pipeline function |
 |---|---|
@@ -55,7 +57,6 @@ The evaluation does not reimplement any pipeline step. It calls `episode_pipe.py
 | PELT segmentation, boundary correction, polypharmacy | `episode_pipe.run_detection` |
 | Removing `_Oral` / `_LAI` before comparing names | `episode_pipe.strip_route_suffix` |
 | Defaults for penalty, min_size, kernel and filters | `episode_pipe.CONFIG` |
-| Timeline figures | `visualize_plotly.make_patient_figure` |
 
 A change to any of these is picked up by the next evaluation run without editing
 `evaluate_episodes.py`. The evaluation adds only what the pipeline doesn't have:
@@ -64,7 +65,7 @@ A change to any of these is picked up by the next evaluation run without editing
 - normalising drug names on both sides
 - the comparison scopes
 - matching and scoring
-- drawing the gold episodes on top of the pipeline's figures
+- the gold-vs-pipeline viewer (`viewer.py`)
 
 ## How the comparison is set up
 
@@ -112,4 +113,29 @@ The 95% confidence intervals come from a patient-level bootstrap (`--bootstrap 1
 | `first_drug_confusion_<pen>.csv` | Gold first drug against predicted first drug |
 | `predicted_episodes_<pen>.csv` | Raw pipeline output for the common patients |
 | `drug_name_mapping.csv` | Every raw name and how it was normalised |
-| `timelines_<pen>.html` | The pipeline's per-patient figure with gold episodes as dashed outlines (open in a browser; works offline) |
+| `timelines_<pen>.html` | The viewer (see below). It holds snippet text, so keep it inside the secure environment |
+
+## Viewer (`timelines_<pen>.html`)
+
+One page per penalty that opens in any browser and works offline. It shows one
+patient at a time, worst episode F1 first.
+
+- **Patient bar.** Use the menu or arrow buttons, or the keys <kbd>n</kbd>/<kbd>p</kbd>. *Show* filters the
+  patients: first drug differs, gold episodes missed, pipeline episodes with no gold match,
+  number of episodes differs, or no pipeline episodes.
+- **Summary.** Episode F1, the first drug in each source, and both drug sequences.
+- **Timeline.** One row per drug.
+  - Dots are mentions: ✕ for status `stop`, ▲ for `start`, hollow if the pipeline never
+    used the row (dose filter or the >5 records rule).
+  - Boxes are pipeline episodes; a dashed border means no gold match.
+  - Red bars under the row are gold episodes; a dotted bar means the STOP_DATE was NULL
+    and the end was filled in.
+  - The shaded band is the scored period, and dotted lines mark the first and last record.
+  - Click a dot to open its snippet.
+- **Drug table.** Mentions, gold and pipeline episodes, and how many are matched, missed or
+  spurious. Click a row, or press <kbd>j</kbd>/<kbd>k</kbd>, to change drug.
+- **Compare panel.** The drug's gold and pipeline episodes side by side: match, IoU,
+  Δstart and Δend (pipeline minus gold, in days), and how each gold end was set.
+- **Snippets.** Every mention of the drug in date order, with the pipeline and gold
+  boundaries drawn between them. Silences of 180 days or more are called out, and the drug
+  and stop/start words are highlighted.
