@@ -41,26 +41,25 @@ CONFIG = {
     # Minimum number of prescriptions per episode segment (PELT min_size).
     'min_size': 2,
 
-    # PELT cost model ('rbf', 'l2', ...).
+    # PELT cost model ('rbf', 'l2', ...).  With encoding='onehot', 'l2' makes a
+    # segment's cost exactly (mentions x Gini impurity): splitting a clean
+    # block of m mentions off a long episode saves about 2m, so the penalty
+    # reads as a minimum episode size (an episode at the record's start or end
+    # needs about penalty / 2 mentions, one in the middle about penalty).
+    # 'rbf' sets its bandwidth from each patient's data, so that scale varies
+    # from patient to patient.
     'kernel': 'rbf',
 
     # How drugs are turned into the signal PELT segments.
     #   'ordinal' → one integer per drug, in order of first appearance.  With
     #               the rbf kernel, drugs with nearby codes look similar (e.g.
-    #               codes 1 and 2 ~0.9), so how detectable a switch is depends
-    #               on the arbitrary code order.
+    #               codes 0 and 2 ~0.6, 1 and 2 ~0.9 in a patient with many
+    #               drugs), so how detectable a switch is depends on the
+    #               arbitrary code order, and a short episode next to a long
+    #               one can be absorbed.
     #   'onehot'  → one column per drug: every pair of drugs is equally
     #               different.
     'encoding': 'ordinal',
-
-    # Short episodes at a segment's edge.  PELT needs roughly log(n) / (cost
-    # per mention) mentions before a split pays for its penalty, so a short
-    # episode next to a long one (e.g. a 5-mention first drug before years of
-    # another) is absorbed into the long one.  When N > 0, a block of at least
-    # N mentions of another drug before the dominant drug's first mention (or
-    # after its last) in a segment becomes an episode of its own, unless it is
-    # the drug of the neighbouring segment.  0 = off.
-    'edge_min_mentions': 0,
 
     # Dose filter for rows outside the supplementary source.
     #   True  → keep such a row only when a numeric dose was parsed.
@@ -434,8 +433,7 @@ def episode_metrics(dg, cmed, start_date, end_date):
 # ---------------------------------------------------------------------------
 # Episode extraction via change-point detection
 # ---------------------------------------------------------------------------
-def medication_timelines_improved(patient_id, penalty=None, min_size=2, kernel='rbf',
-                                  encoding='ordinal', edge_min_mentions=0):
+def medication_timelines_improved(patient_id, penalty=None, min_size=2, kernel='rbf', encoding='ordinal'):
     """
     Detect medication episodes for a single patient using PELT change-point
     detection, then identify polypharmacy periods around each change point.
@@ -452,8 +450,6 @@ def medication_timelines_improved(patient_id, penalty=None, min_size=2, kernel='
         min_size: Minimum segment length for PELT.
         kernel: PELT kernel ('rbf', 'l2', etc.).
         encoding: 'ordinal' or 'onehot' drug signal (see CONFIG).
-        edge_min_mentions: Carve short edge blocks into their own episodes
-            when > 0 (see CONFIG).
 
     Returns:
         results: List of episodes
@@ -534,67 +530,17 @@ def medication_timelines_improved(patient_id, penalty=None, min_size=2, kernel='
     dose_dat = dat[~dat['source_table'].str.startswith(STRUCTURED_PREFIX, na=False)].copy()
     dose_dat['dose_num'] = pd.to_numeric(dose_dat['dose_num'], errors='coerce')
 
-    def emit(med, date, end_date):
-        """Append one episode (average dose and confidence metrics included)."""
-        # Average dose: inclusive on both ends
-        dose = dose_dat[
-            (dose_dat['drug_name'] == med) &
-            (dose_dat['date'] >= date) &
-            (dose_dat['date'] <= end_date)
-        ]['dose_num'].mean()
-
-        # Confidence metrics, computed on the corrected window so they
-        # describe the episode as it is finally reported.
-        n_mentions, purity, max_gap_days = episode_metrics(dg, med, date, end_date)
-
-        results.append([patient_id, len(results), med, date, end_date, dose,
-                        n_mentions, purity, max_gap_days])
-        med_seq.append(med)
-
-    def edge_block(lo, hi, neighbour_med):
-        """
-        The drug of records lo..hi-1 (a segment edge outside the dominant
-        drug's mentions) and its first / last date, if it has at least
-        edge_min_mentions mentions and is not the neighbouring segment's drug.
-        """
-        if not edge_min_mentions or hi <= lo:
-            return None
-        counts = pd.Series(signal2[lo:hi]).value_counts()
-        if counts.empty or counts.iloc[0] < edge_min_mentions or counts.index[0] == neighbour_med:
-            return None
-        med = counts.index[0]
-        med_dates = dates[lo:hi][signal2[lo:hi] == med]
-        return med, pd.Timestamp(med_dates[0]), pd.Timestamp(med_dates[-1])
-
-    # Convert 1-based breakpoints to 0-based array indices, and find each
-    # segment's dominant medication (inclusive of the boundary point).
-    segments = []
     for i in range(len(breakpoints) - 1):
+        # Convert 1-based breakpoints to 0-based array indices
         seg_start_idx = breakpoints[i] - 1
         seg_end_idx = breakpoints[i + 1] - 1
-        episode_meds = signal2[seg_start_idx:seg_end_idx + 1]
-        segments.append((seg_start_idx, seg_end_idx, pd.Series(episode_meds).value_counts().index[0]))
 
-    for i, (seg_start_idx, seg_end_idx, cmed) in enumerate(segments):
         date = pd.Timestamp(dates[seg_start_idx])
         end_date = pd.Timestamp(dates[seg_end_idx])
-        episode_meds = signal2[seg_start_idx:seg_end_idx + 1]
 
-        # ------------------------------------------------------------------
-        # Short episodes at the segment's edges (edge_min_mentions > 0).
-        # The segment's own records start after the record it shares with
-        # the previous segment.
-        # ------------------------------------------------------------------
-        lead = trail = None
-        own_start = seg_start_idx if i == 0 else seg_start_idx + 1
-        cmed_idx = own_start + np.flatnonzero(signal2[own_start:seg_end_idx + 1] == cmed)
-        if edge_min_mentions and len(cmed_idx):
-            prev_med = segments[i - 1][2] if i > 0 else None
-            next_med = segments[i + 1][2] if i + 1 < len(segments) else None
-            lead = edge_block(own_start, cmed_idx[0], prev_med)
-            trail = edge_block(cmed_idx[-1] + 1, seg_end_idx + 1, next_med)
-        if lead:
-            emit(*lead)
+        # Dominant medication in this segment (inclusive of boundary point)
+        episode_meds = signal2[seg_start_idx:seg_end_idx + 1]
+        cmed = pd.Series(episode_meds).value_counts().index[0]
 
         # ------------------------------------------------------------------
         # Boundary date correction
@@ -607,8 +553,6 @@ def medication_timelines_improved(patient_id, penalty=None, min_size=2, kernel='
         # but ONLY when the gap contains no other medication records.
         # The slice must be inclusive of seg_end_idx so that a boundary
         # prescription belonging to cmed is not mistakenly treated as a gap.
-        # A carved edge block (above) has become its own episode, so the
-        # date moves to cmed's first / last mention regardless.
         # ------------------------------------------------------------------
         cmed_mask = episode_meds == cmed
         if cmed_mask.any():
@@ -624,7 +568,7 @@ def medication_timelines_improved(patient_id, penalty=None, min_size=2, kernel='
                 has_meds_before = np.any(
                     (seg_dates > date) & (seg_dates < first_cmed_date)
                 )
-                if not has_meds_before or lead:
+                if not has_meds_before:
                     date = first_cmed_date
 
             # Case 2: breakpoint landed on next med's first mention —
@@ -634,12 +578,23 @@ def medication_timelines_improved(patient_id, penalty=None, min_size=2, kernel='
                 has_meds_after = np.any(
                     (seg_dates > last_cmed_date) & (seg_dates < end_date)
                 )
-                if not has_meds_after or trail:
+                if not has_meds_after:
                     end_date = last_cmed_date
 
-        emit(cmed, date, end_date)
-        if trail:
-            emit(*trail)
+        # Average dose: inclusive on both ends
+        dose = dose_dat[
+            (dose_dat['drug_name'] == cmed) &
+            (dose_dat['date'] >= date) &
+            (dose_dat['date'] <= end_date)
+        ]['dose_num'].mean()
+
+        # Confidence metrics, computed on the corrected window so they
+        # describe the episode as it is finally reported.
+        n_mentions, purity, max_gap_days = episode_metrics(dg, cmed, date, end_date)
+
+        results.append([patient_id, i, cmed, date, end_date, dose,
+                        n_mentions, purity, max_gap_days])
+        med_seq.append(cmed)
 
     polypharmacy_periods = detect_polypharmacy_periods(results, dg)
 
@@ -670,7 +625,7 @@ def _process_patient(args):
     try:
         r, med_seq, poly = medication_timelines_improved(
             patient_id, penalty=penalty, min_size=min_size, kernel=kernel,
-            **dict(zip(('encoding', 'edge_min_mentions'), opts))
+            **dict(zip(('encoding',), opts))
         )
         return patient_id, r, med_seq, poly
     except Exception as e:
@@ -684,14 +639,13 @@ EPISODE_COLUMNS = ['patient_id', 'order', 'medication', 'date', 'end_date', 'dos
                    'n_mentions', 'purity', 'max_gap_days']
 
 
-def run_detection(aps_df, penalty=None, min_size=2, kernel='rbf', workers=None,
-                  encoding='ordinal', edge_min_mentions=0):
+def run_detection(aps_df, penalty=None, min_size=2, kernel='rbf', workers=None, encoding='ordinal'):
     """
     Detect episodes for every patient in `aps_df` (the output of load_data).
 
     Args:
         aps_df: Preprocessed prescription records.
-        penalty, min_size, kernel, encoding, edge_min_mentions: See CONFIG.
+        penalty, min_size, kernel, encoding: See CONFIG.
         workers: Worker processes; None leaves one core free for the OS,
             1 runs in this process (no multiprocessing).
 
@@ -704,8 +658,7 @@ def run_detection(aps_df, penalty=None, min_size=2, kernel='rbf', workers=None,
     aps = aps_df
 
     patient_ids = aps['patient_id'].unique().tolist()
-    args_list = [(patient_id, penalty, min_size, kernel, encoding, edge_min_mentions)
-                 for patient_id in patient_ids]
+    args_list = [(patient_id, penalty, min_size, kernel, encoding) for patient_id in patient_ids]
 
     if workers is None:
         workers = max(1, os.cpu_count() - 1)  # leave one core free for the OS
@@ -751,7 +704,7 @@ if __name__ == '__main__':
 
     timelines, med_seqs, polys = run_detection(
         aps, penalty=CONFIG['penalty'], min_size=CONFIG['min_size'], kernel=CONFIG['kernel'],
-        encoding=CONFIG['encoding'], edge_min_mentions=CONFIG['edge_min_mentions'])
+        encoding=CONFIG['encoding'])
 
     timelines.to_csv(os.path.join(RESULTS_DIR, 'episodes.csv'), index=False)
 

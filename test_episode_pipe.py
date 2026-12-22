@@ -82,26 +82,28 @@ def test_short_first_episode_absorbed_by_default():
     assert g['date'].iloc[0] == pd.Timestamp('2009-01-12')   # starts on the first (olanzapine) record
 
 
-def test_edge_min_mentions_carves_short_first_episode():
-    g = _episodes({'p': SHORT_FIRST}, edge_min_mentions=3)['p']
-    assert list(g['medication'].iloc[:2]) == ['olanzapine', 'risperidone']
-    first, second = g.iloc[0], g.iloc[1]
-    assert (first['date'], first['end_date']) == (pd.Timestamp('2009-01-12'), pd.Timestamp('2009-02-27'))
-    assert first['n_mentions'] == 7
-    risperidone_first = min(t for d, t in SHORT_FIRST if d == 'risperidone')
-    assert second['date'] == pd.Timestamp(risperidone_first)   # starts at its own first mention
-    assert list(g['order']) == list(range(len(g)))
-
-
-def test_edge_block_below_threshold_is_not_carved():
-    g = _episodes({'p': SHORT_FIRST}, edge_min_mentions=8)['p']    # only 7 olanzapine mentions
-    assert g['medication'].iloc[0] == 'risperidone'
-
-
 def test_onehot_encoding_finds_short_first_episode():
-    # With every drug equally different, 7 mentions are enough evidence for PELT itself.
-    g = _episodes({'p': SHORT_FIRST}, encoding='onehot')['p']
-    assert list(g['medication'].iloc[:2]) == ['olanzapine', 'risperidone']
+    # With every drug equally different, 7 mentions are enough evidence for
+    # PELT itself, with the rbf or the l2 (mentions x Gini impurity) cost.
+    risperidone_first = min(t for d, t in SHORT_FIRST if d == 'risperidone')
+    for kernel in ('rbf', 'l2'):
+        g = _episodes({'p': SHORT_FIRST}, encoding='onehot', kernel=kernel)['p']
+        assert list(g['medication'].iloc[:2]) == ['olanzapine', 'risperidone'], kernel
+        first, second = g.iloc[0], g.iloc[1]
+        assert (first['date'], first['end_date']) == (pd.Timestamp('2009-01-12'), pd.Timestamp('2009-02-27'))
+        assert first['n_mentions'] == 7
+        assert second['date'] == pd.Timestamp(risperidone_first)   # starts at its own first mention
+        assert list(g['order']) == list(range(len(g)))
+
+
+def test_onehot_l2_ignores_stray_mentions():
+    # Runs of 1-3 stray mentions of another drug inside a long episode are noise, not episodes.
+    recs = _monthly('quetiapine', '2010-01-01', 300, freq='W')
+    for i in range(10, 290, 40):
+        for j in range(1 + (i // 40) % 3):
+            recs[i + j] = ('haloperidol', recs[i + j][1])
+    g = _episodes({'p': recs}, encoding='onehot', kernel='l2')['p']
+    assert list(g['medication']) == ['quetiapine']
 
 
 def test_onehot_encoding_runs():

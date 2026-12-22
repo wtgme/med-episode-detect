@@ -34,7 +34,8 @@ Useful options:
 | Option | Default | Use |
 |---|---|---|
 | `--penalties` | `config` | `config`, `none` (adaptive log n) or numbers; one column per value in the report |
-| `--encodings`, `--edge-min-mentions` | from CONFIG | Pipeline variants, e.g. `--encodings ordinal onehot --edge-min-mentions 0 3`; one report column per combination with each penalty (e.g. `pen_logn_onehot_edge3`) |
+| `--variants` | from CONFIG | Pipeline variants as `ENCODING:KERNEL`, e.g. `--variants ordinal:rbf onehot:rbf onehot:l2`; each runs with every penalty, one report column each (e.g. `pen_logn_onehot_l2`) |
+| `--dev-frac`, `--split-seed`, `--select-metric` | off | Choose the penalty on a development part of the patients and report it on the rest (see below) |
 | `--require-dose / --no-require-dose` | from CONFIG (on) | The pipeline drops rows whose `dose` has no number followed by a unit (mg, g, ...), unless `source_table` starts with `supplementary`. The script warns if this drops more than half the rows |
 | `--route-suffix` | off | Split oral and LAI forms using `Depot`; the suffix is removed again before comparing with the gold labels |
 | `--keep-status ... / --keep-tense ...` | keep all | e.g. `--keep-status positive`. The run prints the values found |
@@ -103,6 +104,24 @@ rule) and is scored the same way. It appears as `baseline_gapG` columns in the r
 with its own CSVs. Drugs are treated independently, so its episodes of different drugs
 can overlap; PELT's cannot. If the pipeline doesn't clearly beat the baseline, the
 change-point step isn't adding much.
+
+## Choosing the penalty on development patients
+
+Picking the best column of the report and quoting its scores overstates how well it does:
+the penalty was chosen on the same patients. Use `--dev-frac 0.5` to split the scored
+patients into a fixed development half and a test half (the same split every run with the
+same `--split-seed`):
+
+```bash
+python evaluation/evaluate_episodes.py --penalties none 2 3 4 6 8 \
+    --variants ordinal:rbf onehot:rbf onehot:l2 --dev-frac 0.5
+```
+
+For each variant, the report picks the penalty with the best `--select-metric` (episode F1
+by default) on the development patients. It then shows that system's scores on the test
+patients, with a bootstrap 95% CI, and marks the best variant overall; the baselines appear
+for comparison. Report the test-part numbers. `summary.csv` holds every metric for the
+`dev` and `test` subsets.
 
 ## Annotation follow-up cap
 
