@@ -720,8 +720,8 @@ needs no installation or password.
 1. Type your initials in the Reviewer box.
 2. For each patient, check the red bars on the timeline: each is one annotated
    medication episode, left edge = start, right edge = end (dashed = no stop
-   date). The coloured boxes are the algorithm's episodes, for reference.
-   Click a dot to read its note.
+   date). The algorithm's episodes are hidden at first; tick "show algorithm
+   episodes" to compare. Click a dot to read its note.
    - Change dates: drag a red bar's left edge (start) or right edge (end); drag its middle to move it.
    - Add an episode: press "Add episode", then drag along the drug's row from start to end.
    - Split an episode: press "Add episode", then click inside the bar where the new episode starts.

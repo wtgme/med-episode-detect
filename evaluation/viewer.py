@@ -8,7 +8,8 @@ a patient dropdown and Prev / Next navigation.  Per patient:
               1. red bars            human-annotated episodes, above the drug's
                                      row: left edge = start, right edge = end
                                      (dashed = no STOP_DATE); editable for review
-              2. coloured boxes      pipeline episodes (colour per drug); hover
+              2. thin faint bars     algorithm episodes, below the dots, hidden
+                                     unless "show algorithm" is ticked; hover
                                      shows mentions, purity and max gap, with
                                      values worth a second look flagged
               3. red dotted bar      the largest mention gap inside a pipeline
@@ -135,7 +136,6 @@ def make_patient_figure(pid, rec, gold, pred):
         if pd.isna(p['start']):
             continue
         y = y_of[p['drug']]
-        base = PALETTE[y % len(PALETTE)]
         s = p['start']
         e = p['end'] if pd.notna(p['end']) else rec['date'].max()
         hover = (f"<b>{html_mod.escape(_fmt_med(p['drug']))}</b> ep.{int(p['order']) + 1}<br>"
@@ -143,11 +143,11 @@ def make_patient_figure(pid, rec, gold, pred):
         metrics = _metrics_text(p)
         if metrics:
             hover += f"<br>{metrics}"
-        traces.append(go.Scatter(
-            x=[s, e, e, s, s], y=[y - 0.38, y - 0.38, y + 0.38, y + 0.38, y - 0.38],
-            mode='lines', fill='toself', fillcolor=_hex_to_rgba(base, 0.30),
-            line=dict(width=1.5, color=_hex_to_rgba(base, 0.85)), hoveron='fills',
-            text=hover, hoverinfo='text', showlegend=False))
+        traces.append(go.Scatter(      # algorithm episode: a thin, faint bar below the dots
+            x=[s, e, e, s, s], y=[y - 0.32, y - 0.32, y - 0.14, y - 0.14, y - 0.32],
+            mode='lines', fill='toself', fillcolor='rgba(80,95,125,0.20)',   # one neutral colour: red means human
+            line=dict(width=1, color='rgba(80,95,125,0.6)'), hoveron='fills',
+            text=hover, hoverinfo='text', showlegend=False, meta='pipeline'))
 
         if pd.isna(p.get('max_gap_days')) or p['max_gap_days'] <= GAP_FLAG_DAYS:
             continue
@@ -158,7 +158,8 @@ def make_patient_figure(pid, rec, gold, pred):
         g_days, g_start, g_end = gap
         gap_flagged = True
         traces.append(go.Scatter(
-            x=[g_start, g_end], y=[y, y], mode='lines', line=dict(color=FLAG_COLOR, width=3, dash='dot'),
+            x=[g_start, g_end], y=[y - 0.23, y - 0.23], mode='lines', meta='pipeline',
+            line=dict(color='#555', width=2, dash='dot'),
             text=(f"<b>{html_mod.escape(_fmt_med(p['drug']))}</b> — {g_days} day gap<br>"
                   f"{g_start:%Y-%m-%d} → {g_end:%Y-%m-%d}<br>no mention of this drug in between"),
             hoverinfo='text', showlegend=False))
@@ -175,14 +176,14 @@ def make_patient_figure(pid, rec, gold, pred):
             hovertemplate=f"<b>{html_mod.escape(_fmt_med(m))}</b><br>Date: %{{x|%Y-%m-%d}}"
                           "<br>click for the snippet<extra></extra>"))
 
-    traces.append(go.Scatter(x=[None], y=[None], mode='markers', name='Predicted Episode (box)',
-                             marker=dict(size=13, color='rgba(120,120,120,0.4)', symbol='square')))
-    traces.append(go.Scatter(x=[None], y=[None], mode='markers', name='Human-Annotated Episode (red bar)',
+    traces.append(go.Scatter(x=[None], y=[None], mode='markers', name='Algorithm episode (thin bar)', meta='pipeline',
+                             marker=dict(size=9, color='rgba(120,120,120,0.35)', symbol='square')))
+    traces.append(go.Scatter(x=[None], y=[None], mode='markers', name='Human annotation (red bar)',
                              marker=dict(size=13, color='rgba(220,30,30,0.35)', symbol='square',
                                          line=dict(color='red', width=2))))
     if gap_flagged:
-        traces.append(go.Scatter(x=[None], y=[None], mode='lines', name=f'Mention Gap > {GAP_FLAG_DAYS} days',
-                                 line=dict(color=FLAG_COLOR, width=3, dash='dot')))
+        traces.append(go.Scatter(x=[None], y=[None], mode='lines', name=f'Mention gap > {GAP_FLAG_DAYS} days',
+                                 meta='pipeline', line=dict(color='#555', width=2, dash='dot')))
 
     fig = go.Figure(data=traces)
     fig.update_layout(
@@ -337,18 +338,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   __SUB__
   <span class="badge">Interactive — zoom · pan · hover</span>
   <br><span style="font-size:12px;color:#777">
-    Hover a predicted episode box for its confidence metrics. Click a mention to open its snippet below.
+    Red bars are the human annotation; tick "show algorithm episodes" to compare with the algorithm. Click a mention to open its snippet below.
     To correct the human annotation, enter your initials and see "How to review".
   </span>
 </p>
 
 <div class="legend-row">
   <strong style="font-size:13px">Legend:</strong>
-  <div class="li"><div class="sw" style="background:rgba(100,100,210,0.3);border:2px solid rgba(100,100,210,0.85);"></div>
-    Predicted Episode (box colour = drug)</div>
-  <div class="li"><div class="sw" style="background:rgba(220,30,30,0.28);border:2px solid red;"></div>Human-Annotated Episode (dashed: no stop date)</div>
+  <div class="li"><div class="sw" style="background:rgba(220,30,30,0.28);border:2px solid red;"></div>Human annotation (dashed: no stop date)</div>
+  <div class="li"><div class="sw" style="border:1.5px dashed rgba(220,30,30,0.45);"></div>Its original position, before your change</div>
   <div class="li"><div style="width:10px;height:10px;border-radius:50%;background:#636efa;opacity:0.85;"></div>Mentions</div>
-  <div class="li"><div style="width:20px;height:0;border-top:3px dotted #c0392b;"></div>Mention Gap &gt; __GAP__ days (inside an episode)</div>
+  <div class="li"><div style="width:20px;height:6px;border-radius:2px;background:rgba(80,95,125,0.20);border:1px solid rgba(80,95,125,0.6);"></div>
+    Algorithm episode (only with "show algorithm episodes"; dotted: mention gap &gt; __GAP__ days)</div>
 </div>
 
 <div class="controls">
@@ -367,7 +368,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <h3 style="margin-top:0">How to review</h3>
   <p>Each <b style="color:red">red bar</b> is one episode in the human annotation, above its drug's row: the
      <b>left edge is the start</b> and the <b>right edge is the end</b>. A dashed outline means the annotation has
-     no stop date. The blue/coloured boxes are the algorithm's episodes, for reference only. Click a dot to read its note.</p>
+     no stop date. After you change or remove an episode, a faint dashed outline shows where it was.
+     The algorithm's episodes are hidden so they do not steer the review; tick <b>show algorithm episodes</b> to compare
+     (thin faint bars under the dots). Click a dot to read its note.</p>
   <ul>
     <li><b>Change the dates</b>: drag a red bar's left edge (start) or right edge (end); drag its middle to move it.</li>
     <li><b>Add an episode</b>: press <b>Add episode</b>, then drag along the drug's row from the start to the end.</li>
@@ -395,6 +398,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <button class="ghost small" id="m-move">Move / zoom</button>
     <button class="ghost small" id="m-add">Add episode</button>
     <span id="hint"></span>
+    <span style="flex:1"></span>
+    <label style="font-size:13px" title="Hidden by default so the review is not steered by the algorithm">
+      <input type="checkbox" id="show-pipe"> show algorithm episodes</label>
     <span style="flex:1"></span>
     <button class="ghost small" id="pt-reset">undo all changes for this patient</button>
   </div>
@@ -473,7 +479,13 @@ function after(msg) { if (msg) setStatus(msg, 'ok'); save(); drawPlot(); renderE
 
 // ------------------------------------------------------------------ timeline
 function drawPlot() {
-  var f = D.figs[cur], tt = ticks(cur), shapes = [];
+  var f = D.figs[cur], tt = ticks(cur), shapes = [], st = S.patients[cur];
+  // Faint dashed outline where an original annotated episode was before it was changed or removed.
+  if (st) st.eps.filter(function (ep) { return changeOf(ep) === 'changed'; }).concat(st.removed).forEach(function (o) {
+    var y = tt.indexOf(o.g); if (y < 0 || !o.os) return;
+    shapes.push({type: 'rect', x0: o.os, x1: o.oe > o.os ? o.oe : plusDay(o.os), y0: y + 0.08, y1: y + 0.42, layer: 'below',
+                 fillcolor: 'rgba(0,0,0,0)', line: {color: 'rgba(220,30,30,0.45)', width: 1.5, dash: 'dot'}, name: 'ghost'});
+  });
   // One bar per annotated episode, above the drug's dots: left edge = start,
   // right edge = end; dashed outline = no stop date recorded.
   epsOf(cur).forEach(function (ep) {
@@ -490,7 +502,9 @@ function drawPlot() {
   layout.uirevision = cur;
   layout.newshape = {line: {color: 'red', width: 2}, fillcolor: 'rgba(220,30,30,0.28)', opacity: 1};
   busy = true;
-  Plotly.react('main-plot', f.data, layout, {responsive: true, displayModeBar: true})
+  var data = f.data.map(function (t) {      // the algorithm's traces only with "show algorithm episodes"
+    return t.meta === 'pipeline' ? Object.assign({}, t, {visible: S.showPipe ? true : false}) : t; });
+  Plotly.react('main-plot', data, layout, {responsive: true, displayModeBar: true})
     .then(function () { busy = false; });
   if (!wired) {
     wired = true;
@@ -660,11 +674,11 @@ function renderEpisodes() {
     h += '<div class="ep removed"><s>' + esc(r.g) + ' ' + esc(r.os) + ' → ' + esc(r.oe) + '</s> removed' +
          '<span style="flex:1"></span><button class="ghost small" data-restore="' + i + '">restore</button></div>';
   });
-  var pipe = (D.episodes[cur] || []).filter(function (it) { return it.src === 'pipeline'; });
-  h += '<div class="eps-h"><b>Predicted episodes</b> <span class="muted" style="font-size:12px">for reference · ' +
+  var pipe = S.showPipe ? (D.episodes[cur] || []).filter(function (it) { return it.src === 'pipeline'; }) : null;
+  if (pipe) h += '<div class="eps-h"><b>Algorithm episodes</b> <span class="muted" style="font-size:12px">for reference · ' +
        'mentions = records of this drug in the window · purity = share of the window\'s records that are this drug · ' +
        'max gap = longest stretch with no mention</span></div>';
-  h += pipe.length ? pipe.map(function (it) {
+  if (pipe) h += pipe.length ? pipe.map(function (it) {
     return '<div class="ep pipe"><b>' + esc(it.g) + '</b> ep.' + esc(it.n) + ': ' + esc(it.s || '?') + ' &rarr; ' +
            esc(it.e || 'ongoing') + (it.m ? '<br><span style="color:#666;font-size:12px">' + it.m + '</span>' : '') + '</div>';
   }).join('') : '<span class="muted">No predicted episodes.</span>';
@@ -820,6 +834,8 @@ $('#pt-reset').onclick = function () {
   if (!S.patients[cur] || !confirm('Undo all your changes for patient ' + cur + '?')) return;
   delete S.patients[cur]; after('changes for this patient undone');
 };
+$('#show-pipe').checked = !!S.showPipe;
+$('#show-pipe').addEventListener('change', function () { S.showPipe = this.checked; save(); drawPlot(); renderEpisodes(); });
 $('#who').addEventListener('change', function () {
   S.reviewer = this.value.trim(); save(); drawPlot();
   if (S.reviewer) setStatus('saved in this browser · Export CSV to send it back', 'ok');

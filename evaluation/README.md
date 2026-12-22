@@ -210,7 +210,10 @@ correct it directly on the timeline by dragging the red bars. The corrected anno
    their reviews of the same patients can be compared.
 2. **Review on the timeline.** Each annotated episode is a red bar above its drug's row:
    the left edge is the start and the right edge is the end. A dashed outline means the
-   annotation has no stop date.
+   annotation has no stop date. After a change, a faint dotted outline shows the episode's
+   original position. The algorithm's episodes are hidden at first, so they don't steer
+   the review. *show algorithm episodes* shows them as thin grey bars under the dots, for
+   comparison.
    - Change dates: drag a bar's left edge (start) or right edge (end), or its middle to
      move it.
    - Add an episode: press *Add episode* and drag along the row from start to end.
