@@ -34,6 +34,7 @@ Useful options:
 | Option | Default | Use |
 |---|---|---|
 | `--penalties` | `config` | `config`, `none` (adaptive log n) or numbers; one column per value in the report |
+| `--encodings`, `--edge-min-mentions` | from CONFIG | Pipeline variants, e.g. `--encodings ordinal onehot --edge-min-mentions 0 3`; one report column per combination with each penalty (e.g. `pen_logn_onehot_edge3`) |
 | `--require-dose / --no-require-dose` | from CONFIG (on) | The pipeline drops rows whose `dose` has no number followed by a unit (mg, g, ...), unless `source_table` starts with `supplementary`. The script warns if this drops more than half the rows |
 | `--route-suffix` | off | Split oral and LAI forms using `Depot`; the suffix is removed again before comparing with the gold labels |
 | `--keep-status ... / --keep-tense ...` | keep all | e.g. `--keep-status positive`. The run prints the values found |

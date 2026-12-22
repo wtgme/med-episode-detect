@@ -91,6 +91,9 @@ near the top of the file:
 CONFIG = {
     'penalty': None,   # None → adaptive log(n); or a fixed number e.g. 7
     'min_size': 2,
+    'encoding': 'ordinal',      # or 'onehot'
+    'edge_min_mentions': 0,     # e.g. 3; 0 = off
+    ...
 }
 ```
 
@@ -98,8 +101,10 @@ CONFIG = {
 |---|---|---|
 | `penalty` | `None` | PELT penalty controlling episode granularity — **higher → fewer episodes**. `None` uses an adaptive BIC-style penalty `log(n)`, computed per patient so longer prescription histories require stronger evidence to split an episode. Set a fixed number (e.g. `7`) to apply the same penalty to every patient. |
 | `min_size` | `2` | Minimum number of prescriptions per episode segment. Raise to suppress very short episodes. |
+| `encoding` | `'ordinal'` | How drugs become the signal PELT segments. `'ordinal'` gives each drug an integer in order of first appearance; with the `rbf` kernel, drugs with nearby codes look similar, so how easily a switch is detected depends on that arbitrary order (and blurs further in patients with many different drugs). `'onehot'` makes every pair of drugs equally different. |
+| `edge_min_mentions` | `0` | Short episodes next to long ones. An episode needs roughly `log(n)` mentions' worth of evidence to pay for a change point, so in a long record a short episode (e.g. a 5-mention first drug before years of another) is absorbed into its neighbour. With `N > 0`, a block of at least `N` mentions of another drug before the dominant drug's first mention, or after its last, inside a segment becomes an episode of its own, unless it is the neighbouring segment's drug. `0` = off. |
 
-These two values are applied uniformly to all patients. To experiment, edit the
+These values are applied uniformly to all patients. To experiment, edit the
 `CONFIG` block and re-run `python episode_pipe.py` (or `python run_pipeline.py`).
 
 > **Note on `penalty=None` vs a fixed value:** a fixed penalty (such as the

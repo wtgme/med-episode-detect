@@ -716,6 +716,10 @@ def parse_args():
                    help="PELT penalties to evaluate: 'config' (episode_pipe CONFIG), 'none' "
                         "(adaptive log n) or numbers, e.g. --penalties none 3 5 7 10")
     a.add_argument('--min-size', type=int, default=ep.CONFIG['min_size'])
+    a.add_argument('--encodings', nargs='+', choices=['ordinal', 'onehot'], default=[ep.CONFIG['encoding']],
+                   help='drug signal(s) for PELT; one report column per combination (default from CONFIG)')
+    a.add_argument('--edge-min-mentions', nargs='+', type=int, default=[ep.CONFIG['edge_min_mentions']],
+                   help='carve short edge episodes with at least N mentions (0 = off); several values allowed')
     a.add_argument('--kernel', default=ep.CONFIG['kernel'])
     a.add_argument('--require-dose', action=argparse.BooleanOptionalAction, default=ep.CONFIG['require_dose'],
                    help="pipeline dose filter (default from episode_pipe CONFIG)")
@@ -818,13 +822,18 @@ def main():
                    keep_status=args.keep_status, keep_tense=args.keep_tense)
     summaries, viewer_jobs = [], []
 
-    systems = [('pipeline', p) for p in penalties] + [('baseline', g) for g in baseline_gaps]
+    variants = [(p, enc, edge) for p in penalties for enc in dict.fromkeys(args.encodings)
+                for edge in dict.fromkeys(args.edge_min_mentions)]
+    systems = [('pipeline', v) for v in variants] + [('baseline', g) for g in baseline_gaps]
     for kind, param in systems:
         if kind == 'pipeline':
-            tag = penalty_tag(param)
-            print(f"\n=== Running episode_pipe with penalty={tag} ===")
-            pred, _, _ = ep.run_detection(aps, penalty=param, min_size=args.min_size,
-                                          kernel=args.kernel, workers=args.workers)
+            pen, enc, edge = param
+            tag = (penalty_tag(pen) + ('' if enc == 'ordinal' else f'_{enc}')
+                   + (f'_edge{edge}' if edge else ''))
+            print(f"\n=== Running episode_pipe: penalty={penalty_tag(pen)}, encoding={enc}, "
+                  f"edge_min_mentions={edge} ===")
+            pred, _, _ = ep.run_detection(aps, penalty=pen, min_size=args.min_size, kernel=args.kernel,
+                                          workers=args.workers, encoding=enc, edge_min_mentions=edge)
         else:
             tag = f'baseline_gap{param}'
             print(f"\n=== Gap baseline: new episode after more than {param} days without a mention ===")
@@ -849,7 +858,10 @@ def main():
             for subset, mask in [('all_common', np.ones(len(pp), bool)), ('with_prediction', pp['has_prediction'].values)]:
                 sub_pp = pp[mask]
                 sub_pairs = pairs[pairs['patient_id'].isin(sub_pp['patient_id'])]
-                s = dict(system=tag, penalty=tag if kind == 'pipeline' else '', scope=scope, subset=subset)
+                s = dict(system=tag, penalty=penalty_tag(param[0]) if kind == 'pipeline' else '',
+                         encoding=param[1] if kind == 'pipeline' else '',
+                         edge_min_mentions=param[2] if kind == 'pipeline' else '',
+                         scope=scope, subset=subset)
                 s.update(aggregate(sub_pp, sub_pairs, tols, args.bootstrap))
                 s.update(run_cfg)
                 summaries.append(s)
@@ -924,15 +936,16 @@ def make_report(summary, tols, n_common, only_gold, only_input, out, cap_how=Non
                      f"episode until a gap of more than G days (episodes need >= {baseline_min} mentions)")
     lines.append('')
     w = max(len(r[0]) for r in rows) + 2
+    cw = max([17] + [len(str(c)) + 2 for c in summary['system'].unique()])
     for scope in SCOPES:
         t = summary[(summary['scope'] == scope) & (summary['subset'] == 'all_common')].set_index('system')
         desc = ("episodes clipped to the period covered by both sources" if scope == 'common_window'
                 else "all episodes, no clipping")
         lines.append(f"Scope: {scope} ({desc})")
-        lines.append(' ' * w + ''.join(f"{c:>17}" for c in t.index))
+        lines.append(' ' * w + ''.join(f"{c:>{cw}}" for c in t.index))
         for label, key, kind in rows:
             if key in t.columns:
-                lines.append(f"{label:<{w}}" + ''.join(f"{f(t.at[c, key], kind):>17}" for c in t.index))
+                lines.append(f"{label:<{w}}" + ''.join(f"{f(t.at[c, key], kind):>{cw}}" for c in t.index))
         lines.append('')
     lines.append(f"All metrics, incl. the 'with_prediction' patient subset: {out / 'summary.csv'}")
     return '\n'.join(lines)
