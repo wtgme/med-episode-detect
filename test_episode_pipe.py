@@ -42,7 +42,8 @@ def _spread(drug, start, end, n, seed):
 # haloperidol among them -- before four years of risperidone.  The ordinal
 # drug codes run 0..9, so the rbf kernel's median-heuristic scale is small and
 # olanzapine (code 0) looks 64% similar to risperidone (code 2); together with
-# the log(n) penalty, the default absorbs the first episode into risperidone.
+# the log(n) penalty, ordinal + rbf (the defaults before one-hot + l2)
+# absorbs the first episode into risperidone.
 SHORT_FIRST = (
     [('olanzapine', d) for d in ('2009-01-12', '2009-01-20', '2009-01-22', '2009-01-29', '2009-01-31',
                                  '2009-02-03', '2009-02-27')]
@@ -76,10 +77,25 @@ def test_single_medication_patients_get_one_episode():
         assert g['n_mentions'].iloc[0] == n
 
 
-def test_short_first_episode_absorbed_by_default():
-    g = _episodes({'p': SHORT_FIRST})['p']
+def test_short_first_episode_absorbed_with_ordinal_rbf():
+    # The previous defaults (ordinal codes, rbf cost) absorb it.
+    g = _episodes({'p': SHORT_FIRST}, encoding='ordinal', kernel='rbf')['p']
     assert g['medication'].iloc[0] == 'risperidone'
     assert g['date'].iloc[0] == pd.Timestamp('2009-01-12')   # starts on the first (olanzapine) record
+
+
+def test_defaults_find_short_first_episode():
+    assert (ep.CONFIG['encoding'], ep.CONFIG['kernel'], ep.CONFIG['require_dose']) == ('onehot', 'l2', False)
+    g = _episodes({'p': SHORT_FIRST})['p']
+    assert list(g['medication'].iloc[:2]) == ['olanzapine', 'risperidone']
+
+
+def test_no_dose_rows_kept_by_default():
+    recs = _records({'p': _monthly('olanzapine', '2020-01-01', 8)})
+    recs.loc[:3, 'dose'] = None                  # half the mentions have no dose
+    aps = ep.load_data(recs)
+    assert len(aps) == 8
+    assert len(ep.load_data(recs, require_dose=True)) == 4
 
 
 def test_onehot_encoding_finds_short_first_episode():
