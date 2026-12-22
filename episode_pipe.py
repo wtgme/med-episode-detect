@@ -41,8 +41,25 @@ CONFIG = {
     # Minimum number of prescriptions per episode segment (PELT min_size).
     'min_size': 2,
 
-    # PELT cost model ('rbf', 'l2', ...).
+    # PELT cost model ('rbf', 'l2', ...).  With encoding='onehot', 'l2' makes a
+    # segment's cost exactly (mentions x Gini impurity): splitting a clean
+    # block of m mentions off a long episode saves about 2m, so the penalty
+    # reads as a minimum episode size (an episode at the record's start or end
+    # needs about penalty / 2 mentions, one in the middle about penalty).
+    # 'rbf' sets its bandwidth from each patient's data, so that scale varies
+    # from patient to patient.
     'kernel': 'rbf',
+
+    # How drugs are turned into the signal PELT segments.
+    #   'ordinal' → one integer per drug, in order of first appearance.  With
+    #               the rbf kernel, drugs with nearby codes look similar (e.g.
+    #               codes 0 and 2 ~0.6, 1 and 2 ~0.9 in a patient with many
+    #               drugs), so how detectable a switch is depends on the
+    #               arbitrary code order, and a short episode next to a long
+    #               one can be absorbed.
+    #   'onehot'  → one column per drug: every pair of drugs is equally
+    #               different.
+    'encoding': 'ordinal',
 
     # Dose filter for rows outside the supplementary source.
     #   True  → keep such a row only when a numeric dose was parsed.
@@ -416,7 +433,7 @@ def episode_metrics(dg, cmed, start_date, end_date):
 # ---------------------------------------------------------------------------
 # Episode extraction via change-point detection
 # ---------------------------------------------------------------------------
-def medication_timelines_improved(patient_id, penalty=None, min_size=2, kernel='rbf'):
+def medication_timelines_improved(patient_id, penalty=None, min_size=2, kernel='rbf', encoding='ordinal'):
     """
     Detect medication episodes for a single patient using PELT change-point
     detection, then identify polypharmacy periods around each change point.
@@ -432,6 +449,7 @@ def medication_timelines_improved(patient_id, penalty=None, min_size=2, kernel='
                  per patient, scaling with signal length only.
         min_size: Minimum segment length for PELT.
         kernel: PELT kernel ('rbf', 'l2', etc.).
+        encoding: 'ordinal' or 'onehot' drug signal (see CONFIG).
 
     Returns:
         results: List of episodes
@@ -471,7 +489,16 @@ def medication_timelines_improved(patient_id, penalty=None, min_size=2, kernel='
     if not single_med:
         # Adaptive jump: 0.1% of signal length, minimum 1
         jump = max(1, int(len(signal) * 0.001))
-        algo = rpt.Pelt(model=kernel, jump=jump, min_size=min_size).fit(signal)
+        if encoding == 'onehot':
+            # One column per drug; a missing drug name (code -1) is an all-zero row.
+            fit_signal = np.zeros((len(signal), max(len(valid_categories), 1)))
+            known = signal >= 0
+            fit_signal[np.flatnonzero(known), signal[known]] = 1.0
+        elif encoding == 'ordinal':
+            fit_signal = signal
+        else:
+            raise ValueError(f"unknown encoding {encoding!r}")
+        algo = rpt.Pelt(model=kernel, jump=jump, min_size=min_size).fit(fit_signal)
 
         # BIC-style adaptive penalty: scales with signal length so longer records
         # require stronger evidence to add a breakpoint.  The RBF kernel cost is
@@ -594,10 +621,11 @@ def _process_patient(args):
     Returns (patient_id, results, med_seq, polypharmacy_periods) on success, or
     (patient_id, None, error_string, None) on failure so the main process can log the error.
     """
-    patient_id, penalty, min_size, kernel = args
+    patient_id, penalty, min_size, kernel, *opts = args
     try:
         r, med_seq, poly = medication_timelines_improved(
-            patient_id, penalty=penalty, min_size=min_size, kernel=kernel
+            patient_id, penalty=penalty, min_size=min_size, kernel=kernel,
+            **dict(zip(('encoding',), opts))
         )
         return patient_id, r, med_seq, poly
     except Exception as e:
@@ -611,13 +639,13 @@ EPISODE_COLUMNS = ['patient_id', 'order', 'medication', 'date', 'end_date', 'dos
                    'n_mentions', 'purity', 'max_gap_days']
 
 
-def run_detection(aps_df, penalty=None, min_size=2, kernel='rbf', workers=None):
+def run_detection(aps_df, penalty=None, min_size=2, kernel='rbf', workers=None, encoding='ordinal'):
     """
     Detect episodes for every patient in `aps_df` (the output of load_data).
 
     Args:
         aps_df: Preprocessed prescription records.
-        penalty, min_size, kernel: See CONFIG.
+        penalty, min_size, kernel, encoding: See CONFIG.
         workers: Worker processes; None leaves one core free for the OS,
             1 runs in this process (no multiprocessing).
 
@@ -630,7 +658,7 @@ def run_detection(aps_df, penalty=None, min_size=2, kernel='rbf', workers=None):
     aps = aps_df
 
     patient_ids = aps['patient_id'].unique().tolist()
-    args_list = [(patient_id, penalty, min_size, kernel) for patient_id in patient_ids]
+    args_list = [(patient_id, penalty, min_size, kernel, encoding) for patient_id in patient_ids]
 
     if workers is None:
         workers = max(1, os.cpu_count() - 1)  # leave one core free for the OS
@@ -675,7 +703,8 @@ if __name__ == '__main__':
     os.makedirs(RESULTS_DIR, exist_ok=True)
 
     timelines, med_seqs, polys = run_detection(
-        aps, penalty=CONFIG['penalty'], min_size=CONFIG['min_size'], kernel=CONFIG['kernel'])
+        aps, penalty=CONFIG['penalty'], min_size=CONFIG['min_size'], kernel=CONFIG['kernel'],
+        encoding=CONFIG['encoding'])
 
     timelines.to_csv(os.path.join(RESULTS_DIR, 'episodes.csv'), index=False)
 

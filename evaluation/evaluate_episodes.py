@@ -29,6 +29,7 @@ matching names and episodes, scoring, and the gold-vs-pipeline viewer
 (evaluation/viewer.py).
 """
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -716,7 +717,15 @@ def parse_args():
                    help="PELT penalties to evaluate: 'config' (episode_pipe CONFIG), 'none' "
                         "(adaptive log n) or numbers, e.g. --penalties none 3 5 7 10")
     a.add_argument('--min-size', type=int, default=ep.CONFIG['min_size'])
-    a.add_argument('--kernel', default=ep.CONFIG['kernel'])
+    a.add_argument('--variants', nargs='+', default=[f"{ep.CONFIG['encoding']}:{ep.CONFIG['kernel']}"],
+                   help="pipeline variants as ENCODING:KERNEL, e.g. ordinal:rbf onehot:rbf onehot:l2; "
+                        "each is run with every penalty (default from episode_pipe CONFIG)")
+    a.add_argument('--dev-frac', type=float, default=0.0,
+                   help='split the scored patients into a development part of this size (e.g. 0.5) and a '
+                        'test part: the penalty is chosen on development and reported on test (0 = off)')
+    a.add_argument('--split-seed', default='dev-test-v1', help='changes which patients fall in each part')
+    a.add_argument('--select-metric', default='ep_overlap_F1',
+                   help='summary.csv metric maximised on the development part (default ep_overlap_F1)')
     a.add_argument('--require-dose', action=argparse.BooleanOptionalAction, default=ep.CONFIG['require_dose'],
                    help="pipeline dose filter (default from episode_pipe CONFIG)")
     a.add_argument('--route-suffix', action=argparse.BooleanOptionalAction, default=ep.CONFIG['route_suffix'])
@@ -769,6 +778,14 @@ def main():
         penalties.append(ep.CONFIG['penalty'] if p == 'config' else None if p == 'none' else float(p))
     penalties = list(dict.fromkeys(penalties))
     baseline_gaps = list(dict.fromkeys(args.baseline_gaps or []))
+    variants = []
+    for v in dict.fromkeys(args.variants):
+        enc, _, kernel = v.partition(':')
+        if enc not in ('ordinal', 'onehot') or not kernel:
+            sys.exit(f"--variants takes ENCODING:KERNEL with ENCODING ordinal or onehot, e.g. onehot:l2 (got {v!r})")
+        variants.append((enc, kernel))
+    if not 0 <= args.dev_frac < 1:
+        sys.exit("--dev-frac must be at least 0 and below 1")
     if args.followup_end_col and (args.followup_start_col or args.followup_months):
         sys.exit("Use either --followup-end-col, or --followup-start-col with --followup-months, not both.")
     if bool(args.followup_start_col) != (args.followup_months is not None):
@@ -811,24 +828,32 @@ def main():
     print(f"  {aps['patient_id'].nunique():,} of {len(common):,} common patients pass the pipeline's "
           f"filters (others get no predicted episodes and score as all-missed)")
 
-    run_cfg = dict(min_size=args.min_size, kernel=args.kernel, require_dose=args.require_dose,
+    run_cfg = dict(min_size=args.min_size, require_dose=args.require_dose,
                    route_suffix=args.route_suffix, date_from=args.date_from, date_to=args.date_to,
                    null_stop=args.null_stop, followup_end=cap_how,
                    baseline_min_mentions=args.baseline_min_mentions,
-                   keep_status=args.keep_status, keep_tense=args.keep_tense)
+                   keep_status=args.keep_status, keep_tense=args.keep_tense,
+                   dev_frac=args.dev_frac, split_seed=args.split_seed if args.dev_frac else '')
     summaries, viewer_jobs = [], []
 
-    systems = [('pipeline', p) for p in penalties] + [('baseline', g) for g in baseline_gaps]
+    def is_dev(pid):
+        """Fixed development / test assignment: the same patients every run with the same seed."""
+        h = hashlib.sha1(f"{args.split_seed}|{pid}".encode()).hexdigest()
+        return int(h[:12], 16) / 16 ** 12 < args.dev_frac
+
+    systems = ([('pipeline', (pen, enc, kernel)) for enc, kernel in variants for pen in penalties]
+               + [('baseline', (g,)) for g in baseline_gaps])
     for kind, param in systems:
         if kind == 'pipeline':
-            tag = penalty_tag(param)
-            print(f"\n=== Running episode_pipe with penalty={tag} ===")
-            pred, _, _ = ep.run_detection(aps, penalty=param, min_size=args.min_size,
-                                          kernel=args.kernel, workers=args.workers)
+            pen, enc, kernel = param
+            tag = penalty_tag(pen) + ('' if (enc, kernel) == ('ordinal', 'rbf') else f'_{enc}_{kernel}')
+            print(f"\n=== Running episode_pipe: penalty={penalty_tag(pen)}, encoding={enc}, kernel={kernel} ===")
+            pred, _, _ = ep.run_detection(aps, penalty=pen, min_size=args.min_size, kernel=kernel,
+                                          workers=args.workers, encoding=enc)
         else:
-            tag = f'baseline_gap{param}'
-            print(f"\n=== Gap baseline: new episode after more than {param} days without a mention ===")
-            pred = gap_baseline(aps, param, args.baseline_min_mentions)
+            tag = f'baseline_gap{param[0]}'
+            print(f"\n=== Gap baseline: new episode after more than {param[0]} days without a mention ===")
+            pred = gap_baseline(aps, param[0], args.baseline_min_mentions)
         pred = pred.sort_values(['patient_id', 'order']).reset_index(drop=True)
         pred.to_csv(out / f'predicted_episodes_{tag}.csv', index=False)
         pred['start'] = pd.to_datetime(pred['date']).dt.normalize()
@@ -846,10 +871,17 @@ def main():
             pp.to_csv(out / f'per_patient_{tag}_{scope}.csv', index=False)
             pairs.to_csv(out / f'episode_pairs_{tag}_{scope}.csv', index=False)
 
-            for subset, mask in [('all_common', np.ones(len(pp), bool)), ('with_prediction', pp['has_prediction'].values)]:
+            subsets = [('all_common', np.ones(len(pp), bool)), ('with_prediction', pp['has_prediction'].values)]
+            if args.dev_frac and scope == PRIMARY_SCOPE:
+                dev = pp['patient_id'].map(is_dev).values
+                subsets += [('dev', dev), ('test', ~dev)]
+            for subset, mask in subsets:
                 sub_pp = pp[mask]
                 sub_pairs = pairs[pairs['patient_id'].isin(sub_pp['patient_id'])]
-                s = dict(system=tag, penalty=tag if kind == 'pipeline' else '', scope=scope, subset=subset)
+                s = dict(system=tag, kind=kind, penalty=penalty_tag(param[0]) if kind == 'pipeline' else '',
+                         encoding=param[1] if kind == 'pipeline' else '',
+                         kernel=param[2] if kind == 'pipeline' else '',
+                         scope=scope, subset=subset)
                 s.update(aggregate(sub_pp, sub_pairs, tols, args.bootstrap))
                 s.update(run_cfg)
                 summaries.append(s)
@@ -872,13 +904,13 @@ def main():
     summary = pd.DataFrame(summaries)
     summary.to_csv(out / 'summary.csv', index=False)
     report = make_report(summary, tols, len(common), only_gold, only_input, out, cap_how,
-                         baseline_gaps, args.baseline_min_mentions)
+                         baseline_gaps, args.baseline_min_mentions, args.select_metric)
     (out / 'report.txt').write_text(report, encoding='utf-8')
     print('\n' + report)
 
 
 def make_report(summary, tols, n_common, only_gold, only_input, out, cap_how=None,
-                baseline_gaps=(), baseline_min=2):
+                baseline_gaps=(), baseline_min=2, select_metric='ep_overlap_F1'):
     def f(x, kind):
         if isinstance(x, str):
             return x
@@ -924,18 +956,62 @@ def make_report(summary, tols, n_common, only_gold, only_input, out, cap_how=Non
                      f"episode until a gap of more than G days (episodes need >= {baseline_min} mentions)")
     lines.append('')
     w = max(len(r[0]) for r in rows) + 2
+    cw = max([17] + [len(str(c)) + 2 for c in summary['system'].unique()])
     for scope in SCOPES:
         t = summary[(summary['scope'] == scope) & (summary['subset'] == 'all_common')].set_index('system')
         desc = ("episodes clipped to the period covered by both sources" if scope == 'common_window'
                 else "all episodes, no clipping")
         lines.append(f"Scope: {scope} ({desc})")
-        lines.append(' ' * w + ''.join(f"{c:>17}" for c in t.index))
+        lines.append(' ' * w + ''.join(f"{c:>{cw}}" for c in t.index))
         for label, key, kind in rows:
             if key in t.columns:
-                lines.append(f"{label:<{w}}" + ''.join(f"{f(t.at[c, key], kind):>17}" for c in t.index))
+                lines.append(f"{label:<{w}}" + ''.join(f"{f(t.at[c, key], kind):>{cw}}" for c in t.index))
         lines.append('')
+    if (summary['subset'] == 'dev').any():
+        lines += selection_report(summary, select_metric, f)
     lines.append(f"All metrics, incl. the 'with_prediction' patient subset: {out / 'summary.csv'}")
     return '\n'.join(lines)
+
+
+def selection_report(summary, metric, f):
+    """
+    Penalty chosen on the development patients, scored on the test patients
+    (headline scope): per pipeline variant, and overall.
+    """
+    d = summary[(summary['scope'] == PRIMARY_SCOPE) & summary['subset'].isin(['dev', 'test'])]
+    if metric not in d.columns:
+        return [f"(--select-metric {metric!r} is not a summary.csv column; no selection made)", '']
+    dev = d[d['subset'] == 'dev'].set_index('system')
+    test = d[d['subset'] == 'test'].set_index('system')
+    pipe = dev[dev['kind'] == 'pipeline']
+    lines = [f"Penalty chosen on the development patients (n={int(dev['n_patients'].iloc[0]):,}) by {metric}, "
+             f"scored on the test patients (n={int(test['n_patients'].iloc[0]):,}); scope {PRIMARY_SCOPE}"]
+    cols = [('dev ' + metric, None), ('test ' + metric, metric), ('test 95% CI', f'{metric}_CI95'),
+            ('test P', 'ep_overlap_P'), ('test R', 'ep_overlap_R'), ('test first drug', 'first_drug_acc')]
+    head = f"{'variant':<16}{'chosen':>22}" + ''.join(f"{c:>{max(14, len(c) + 2)}}" for c, _ in cols)
+    lines.append(head)
+
+    def row(label, system):
+        out = f"{label:<16}{system:>22}"
+        for c, key in cols:
+            w = max(14, len(c) + 2)
+            if key is None:
+                v = f(dev.at[system, metric], 'num')
+            elif key in test.columns:
+                v = f(test.at[system, key], 'pct' if key == 'first_drug_acc' else 'str' if key.endswith('CI95') else 'num')
+            else:
+                v = '-'
+            out += f"{v:>{w}}"
+        return out
+
+    for (enc, kernel), g in pipe.groupby(['encoding', 'kernel'], sort=False):
+        lines.append(row(f"{enc}:{kernel}", g[metric].astype(float).idxmax()))
+    best = pipe[metric].astype(float).idxmax()
+    lines.append(row('best overall', best))
+    for system in dev.index[dev['kind'] == 'baseline']:
+        lines.append(row('baseline', system))
+    lines += ["Report the test-part numbers for the chosen system; the development part was used to choose it.", '']
+    return lines
 
 
 if __name__ == '__main__':

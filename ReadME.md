@@ -91,6 +91,9 @@ near the top of the file:
 CONFIG = {
     'penalty': None,   # None → adaptive log(n); or a fixed number e.g. 7
     'min_size': 2,
+    'kernel': 'rbf',            # or 'l2'
+    'encoding': 'ordinal',      # or 'onehot'
+    ...
 }
 ```
 
@@ -98,8 +101,10 @@ CONFIG = {
 |---|---|---|
 | `penalty` | `None` | PELT penalty controlling episode granularity — **higher → fewer episodes**. `None` uses an adaptive BIC-style penalty `log(n)`, computed per patient so longer prescription histories require stronger evidence to split an episode. Set a fixed number (e.g. `7`) to apply the same penalty to every patient. |
 | `min_size` | `2` | Minimum number of prescriptions per episode segment. Raise to suppress very short episodes. |
+| `kernel` | `'rbf'` | PELT cost model. With `encoding='onehot'`, `'l2'` makes a segment's cost exactly *mentions × Gini impurity*: splitting a clean block of `m` mentions off a long episode saves about `2m`, so the penalty reads as a minimum episode size. With `log(n)`, an episode at the start or end of a record needs about `log(n)/2` mentions (about 2 for 50 records, 3 for 400, 4 for 2,000) and one in the middle about `log(n)`. `'rbf'` sets its bandwidth from each patient's data, so the evidence per mention varies from patient to patient. |
+| `encoding` | `'ordinal'` | How drugs become the signal PELT segments. `'ordinal'` gives each drug an integer in order of first appearance. With the `rbf` kernel, drugs with nearby codes then look similar (e.g. 0.6–0.9 in a patient with many drugs), so how easily a switch is detected depends on that arbitrary order, and a short episode next to a long one can be absorbed. `'onehot'` makes every pair of drugs equally different. |
 
-These two values are applied uniformly to all patients. To experiment, edit the
+These values are applied uniformly to all patients. To experiment, edit the
 `CONFIG` block and re-run `python episode_pipe.py` (or `python run_pipeline.py`).
 
 > **Note on `penalty=None` vs a fixed value:** a fixed penalty (such as the
