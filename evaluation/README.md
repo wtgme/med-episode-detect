@@ -38,6 +38,10 @@ Useful options:
 | `--route-suffix` | off | Split oral and LAI forms using `Depot`; the suffix is removed again before comparing with the gold labels |
 | `--keep-status ... / --keep-tense ...` | keep all | e.g. `--keep-status positive`. The run prints the values found |
 | `--gold-dayfirst / --no-gold-dayfirst` | on | Reads ambiguous gold dates as DD/MM/YYYY. The run prints raw → parsed examples, so check them |
+| `--baseline-gaps` | `90` | Gap baseline(s) scored next to the pipeline, e.g. `--baseline-gaps 30 90 180`; give no value to skip (see below) |
+| `--baseline-min-mentions` | 2 | Gap baseline: episodes need at least this many mentions |
+| `--followup-end-col COL` | — | Annotation column with the date annotated follow-up ended (e.g. `month_24_cap`); see below |
+| `--followup-start-col COL --followup-months N` | — | Alternatively: follow-up ends N months after the date in COL (e.g. `accepted_date`, 24) |
 | `--null-stop` | `next_start` | How a NULL `STOP_DATE` is filled for overlap metrics (see below) |
 | `--drug-map map.csv` | — | Overrides name mapping (`raw_name,normalised`), e.g. for anything flagged `UNMAPPED` |
 | `--tolerances` | `30 90` | Start-date tolerances, in days |
@@ -87,6 +91,38 @@ A change to any of these is picked up by the next evaluation run without editing
      both sources cover: from the later of the first record and the first gold start, to the
      earlier of the last record and the last gold end.
    - `all`: no clipping.
+
+## Gap baseline
+
+A simple method to compare the pipeline against: for each patient and drug, consecutive
+mentions belong to one episode until there is no mention of that drug for more than G
+days. Episodes with fewer than `--baseline-min-mentions` mentions are dropped. It runs on
+the same preprocessed records as the pipeline (after the dose filter and the >5 records
+rule) and is scored the same way. It appears as `baseline_gapG` columns in the report,
+with its own CSVs. Drugs are treated independently, so its episodes of different drugs
+can overlap; PELT's cannot. If the pipeline doesn't clearly beat the baseline, the
+change-point step isn't adding much.
+
+## Annotation follow-up cap
+
+If annotators only recorded episodes up to a point, for example 24 months after
+acceptance, any pipeline episode after that point counts as a false positive. Tell the
+script where follow-up ended:
+
+```bash
+python evaluation/evaluate_episodes.py --followup-end-col month_24_cap
+# or
+python evaluation/evaluate_episodes.py --followup-start-col accepted_date --followup-months 24
+```
+
+The date is read like the other annotation dates (Excel serial numbers and `UTC`
+suffixes are handled), and the run prints examples to check. The script refuses a column
+that isn't dates, such as a 0/1 flag. With a cap:
+
+- the `common_window` scope ends at the cap
+- an episode with a NULL `STOP_DATE` that is still ongoing is filled in up to the cap,
+  not up to the last record
+- the `all` scope is still not clipped, so pipeline episodes after the cap count there
 
 ## Metrics
 
