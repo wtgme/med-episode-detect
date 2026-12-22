@@ -47,8 +47,10 @@ CONFIG = {
     # reads as a minimum episode size (an episode at the record's start or end
     # needs about penalty / 2 mentions, one in the middle about penalty).
     # 'rbf' sets its bandwidth from each patient's data, so that scale varies
-    # from patient to patient.
-    'kernel': 'rbf',
+    # from patient to patient.  Default 'l2' (with 'onehot' and the log(n)
+    # penalty): best episode F1 against the human annotation, with the
+    # penalty chosen on a development half and scored on a test half.
+    'kernel': 'l2',
 
     # How drugs are turned into the signal PELT segments.
     #   'ordinal' → one integer per drug, in order of first appearance.  With
@@ -58,14 +60,16 @@ CONFIG = {
     #               arbitrary code order, and a short episode next to a long
     #               one can be absorbed.
     #   'onehot'  → one column per drug: every pair of drugs is equally
-    #               different.
-    'encoding': 'ordinal',
+    #               different (default).
+    'encoding': 'onehot',
 
     # Dose filter for rows outside the supplementary source.
     #   True  → keep such a row only when a numeric dose was parsed.
-    #   False → keep every row.
+    #   False → keep every row (default: a mention without a parseable dose
+    #           is still evidence of the drug; doses are averaged from the
+    #           rows that have one).
     # Supplementary rows are kept either way.
-    'require_dose': True,
+    'require_dose': False,
 
     # True → append the route from the `Depot` column (0 → "_Oral",
     # 1 → "_LAI") so oral and long-acting injectable forms of one drug are
@@ -205,7 +209,7 @@ def strip_route_suffix(name):
 # ---------------------------------------------------------------------------
 # Load and preprocess antipsychotic prescription data
 # ---------------------------------------------------------------------------
-def load_data(data_file, require_dose=True, route_suffix=False, date_from=None, date_to=None):
+def load_data(data_file, require_dose=False, route_suffix=False, date_from=None, date_to=None):
     """
     Read the prescription records and apply preprocessing.  See CONFIG for
     the meaning of each option.
@@ -433,7 +437,7 @@ def episode_metrics(dg, cmed, start_date, end_date):
 # ---------------------------------------------------------------------------
 # Episode extraction via change-point detection
 # ---------------------------------------------------------------------------
-def medication_timelines_improved(patient_id, penalty=None, min_size=2, kernel='rbf', encoding='ordinal'):
+def medication_timelines_improved(patient_id, penalty=None, min_size=2, kernel='l2', encoding='onehot'):
     """
     Detect medication episodes for a single patient using PELT change-point
     detection, then identify polypharmacy periods around each change point.
@@ -501,9 +505,10 @@ def medication_timelines_improved(patient_id, penalty=None, min_size=2, kernel='
         algo = rpt.Pelt(model=kernel, jump=jump, min_size=min_size).fit(fit_signal)
 
         # BIC-style adaptive penalty: scales with signal length so longer records
-        # require stronger evidence to add a breakpoint.  The RBF kernel cost is
-        # already normalised, so var(signal) is not included (it would over-penalise
-        # patients with many different medications).
+        # require stronger evidence to add a breakpoint.  With one-hot + l2 the
+        # cost is (mentions x Gini impurity), so log(n) acts as a minimum episode
+        # size (see CONFIG['kernel']); var(signal) is not included (it would
+        # over-penalise patients with many different medications).
         if penalty is None:
             pen = np.log(len(signal))
         else:
@@ -639,7 +644,7 @@ EPISODE_COLUMNS = ['patient_id', 'order', 'medication', 'date', 'end_date', 'dos
                    'n_mentions', 'purity', 'max_gap_days']
 
 
-def run_detection(aps_df, penalty=None, min_size=2, kernel='rbf', workers=None, encoding='ordinal'):
+def run_detection(aps_df, penalty=None, min_size=2, kernel='l2', workers=None, encoding='onehot'):
     """
     Detect episodes for every patient in `aps_df` (the output of load_data).
 

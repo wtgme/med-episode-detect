@@ -36,7 +36,7 @@ Useful options:
 | `--penalties` | `config` | `config`, `none` (adaptive log n) or numbers; one column per value in the report |
 | `--variants` | from CONFIG | Pipeline variants as `ENCODING:KERNEL`, e.g. `--variants ordinal:rbf onehot:rbf onehot:l2`; each runs with every penalty, one report column each (e.g. `pen_logn_onehot_l2`) |
 | `--dev-frac`, `--split-seed`, `--select-metric` | off | Choose the penalty on a development part of the patients and report it on the rest (see below) |
-| `--require-dose / --no-require-dose` | from CONFIG (on) | The pipeline drops rows whose `dose` has no number followed by a unit (mg, g, ...), unless `source_table` starts with `supplementary`. The script warns if this drops more than half the rows |
+| `--require-dose / --no-require-dose` | from CONFIG (off) | The pipeline drops rows whose `dose` has no number followed by a unit (mg, g, ...), unless `source_table` starts with `supplementary`. The script warns if this drops more than half the rows |
 | `--route-suffix` | off | Split oral and LAI forms using `Depot`; the suffix is removed again before comparing with the gold labels |
 | `--keep-status ... / --keep-tense ...` | keep all | e.g. `--keep-status positive`. The run prints the values found |
 | `--gold-dayfirst / --no-gold-dayfirst` | on | Reads ambiguous gold dates as DD/MM/YYYY. The run prints raw → parsed examples, so check them |

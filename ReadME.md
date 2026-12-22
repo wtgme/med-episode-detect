@@ -91,8 +91,9 @@ near the top of the file:
 CONFIG = {
     'penalty': None,   # None → adaptive log(n); or a fixed number e.g. 7
     'min_size': 2,
-    'kernel': 'rbf',            # or 'l2'
-    'encoding': 'ordinal',      # or 'onehot'
+    'kernel': 'l2',             # or 'rbf'
+    'encoding': 'onehot',       # or 'ordinal'
+    'require_dose': False,      # True → drop rows without a parseable dose
     ...
 }
 ```
@@ -101,8 +102,9 @@ CONFIG = {
 |---|---|---|
 | `penalty` | `None` | PELT penalty controlling episode granularity — **higher → fewer episodes**. `None` uses an adaptive BIC-style penalty `log(n)`, computed per patient so longer prescription histories require stronger evidence to split an episode. Set a fixed number (e.g. `7`) to apply the same penalty to every patient. |
 | `min_size` | `2` | Minimum number of prescriptions per episode segment. Raise to suppress very short episodes. |
-| `kernel` | `'rbf'` | PELT cost model. With `encoding='onehot'`, `'l2'` makes a segment's cost exactly *mentions × Gini impurity*: splitting a clean block of `m` mentions off a long episode saves about `2m`, so the penalty reads as a minimum episode size. With `log(n)`, an episode at the start or end of a record needs about `log(n)/2` mentions (about 2 for 50 records, 3 for 400, 4 for 2,000) and one in the middle about `log(n)`. `'rbf'` sets its bandwidth from each patient's data, so the evidence per mention varies from patient to patient. |
-| `encoding` | `'ordinal'` | How drugs become the signal PELT segments. `'ordinal'` gives each drug an integer in order of first appearance. With the `rbf` kernel, drugs with nearby codes then look similar (e.g. 0.6–0.9 in a patient with many drugs), so how easily a switch is detected depends on that arbitrary order, and a short episode next to a long one can be absorbed. `'onehot'` makes every pair of drugs equally different. |
+| `kernel` | `'l2'` | PELT cost model. With `encoding='onehot'`, `'l2'` makes a segment's cost exactly *mentions × Gini impurity*: splitting a clean block of `m` mentions off a long episode saves about `2m`, so the penalty reads as a minimum episode size. With `log(n)`, an episode at the start or end of a record needs about `log(n)/2` mentions (about 2 for 50 records, 3 for 400, 4 for 2,000) and one in the middle about `log(n)`. `'rbf'` sets its bandwidth from each patient's data, so the evidence per mention varies from patient to patient. Against the human annotation (penalty chosen on a development half, scored on a test half), `onehot` + `l2` + `log(n)` gave the best episode F1 (0.755 vs 0.721 for `ordinal` + `rbf`) and first-drug accuracy (91.8% vs 84.6%). |
+| `encoding` | `'onehot'` | How drugs become the signal PELT segments. `'ordinal'` gives each drug an integer in order of first appearance. With the `rbf` kernel, drugs with nearby codes then look similar (e.g. 0.6–0.9 in a patient with many drugs), so how easily a switch is detected depends on that arbitrary order, and a short episode next to a long one can be absorbed. `'onehot'` makes every pair of drugs equally different. |
+| `require_dose` | `False` | `True` keeps a row outside the `supplementary` source only when a numeric dose with a unit was parsed. `False` keeps every mention, since a mention without a dose is still evidence of the drug; doses are averaged from the rows that have one. |
 
 These values are applied uniformly to all patients. To experiment, edit the
 `CONFIG` block and re-run `python episode_pipe.py` (or `python run_pipeline.py`).
