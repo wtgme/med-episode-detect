@@ -1,6 +1,6 @@
 # Evaluation against human-annotated episodes
 
-Only the code is tracked here: `evaluate_episodes.py`, `viewer.py`, this README and `.gitignore`.
+Only the code is tracked here: `evaluate_episodes.py`, `viewer.py`, `collect_reviews.py`, this README and `.gitignore`.
 `evaluation/.gitignore` ignores everything else in the folder, so the annotation file you
 put here and everything written to `results/` stay out of git.
 Check with `git status` before committing: no data or results files should be listed.
@@ -47,6 +47,7 @@ Useful options:
 | `--null-stop` | `next_start` | How a NULL `STOP_DATE` is filled for overlap metrics (see below) |
 | `--drug-map map.csv` | — | Overrides name mapping (`raw_name,normalised`), e.g. for anything flagged `UNMAPPED` |
 | `--tolerances` | `30 90` | Start-date tolerances, in days |
+| `--plot-sample N`, `--sample-seed` | off | Patients in the viewer: a random sample of N scored patients (for clinician review) |
 | `--plot-n`, `--plot-ids`, `--plot-all` | 50 | Patients in the viewer: the N with the lowest episode F1, plus any brcids you name, or every scored patient |
 | `--no-snippets`, `--snippet-col`, `--snippet-chars` | `snippet`, 1500 | Snippet text in the viewer |
 | `--date-from / --date-to` | from CONFIG | Passed to the pipeline's date window |
@@ -188,3 +189,56 @@ Prev / Next.
 - **Episodes.** The pipeline and human-annotated episodes, listed.
 - **Mentions.** Every mention in date order with its snippet, with the drug name
   highlighted. Filter by drug.
+
+## Clinician review
+
+The viewer page doubles as a review tool for the human annotation, so clinicians can
+correct it directly on the timeline by dragging the red bars. The corrected annotation can then be used as `--gold`.
+
+1. **Build a review package** from a random sample of patients:
+   ```bash
+   python evaluation/evaluate_episodes.py --plot-sample 100 --sample-seed 1 --review-package
+   ```
+   This writes `evaluation/results/review_package_<system>_<time>/` and a zip of it. The
+   folder contains:
+   - the page
+   - `HOW_TO_REVIEW.txt`, the instructions for reviewers
+   - `patients.csv`, a record of the patients in this sample
+   - an empty `returned/` folder for the reviewers' exports
+
+   Put the folder in the shared folder. Every reviewer should use the same page, so that
+   their reviews of the same patients can be compared.
+2. **Review on the timeline.** Each annotated episode is a red bar above its drug's row:
+   the left edge is the start and the right edge is the end. A dashed outline means the
+   annotation has no stop date. After a change, a faint dotted outline shows the episode's
+   original position. The algorithm's episodes are hidden at first, so they don't steer
+   the review. *show algorithm episodes* shows them as thin grey bars under the dots, for
+   comparison.
+   - Change dates: drag a bar's left edge (start) or right edge (end), or its middle to
+     move it.
+   - Add an episode: press *Add episode* and drag along the row from start to end.
+   - Split an episode (it stopped and a new one started): in *Add episode* mode, click
+     inside the bar where the new episode starts.
+   - Remove an episode: *remove* in the list under the plot.
+   - Exact dates: type them in the list.
+   - *I have reviewed this patient* records the patient as checked, including "no change".
+3. **Saving.** Work is saved in the browser automatically. *Export CSV* writes
+   `episode_review_<initials>_<time>.csv`. Each export is a complete record of everything
+   reviewed in that browser, on any page: original and corrected dates, which page, and
+   when the page was built. Reviews made on different samples or pages therefore all
+   carry over. *Import CSV* continues from an export, for example on another computer.
+4. **Merge.** Put the returned files in `evaluation/reviews/` and run:
+   ```bash
+   python evaluation/collect_reviews.py
+   ```
+   For each reviewer and patient, it uses the latest saved version. It prints how many
+   original episodes were kept, moved or removed, how many were added, how far boundaries
+   moved, and agreement between reviewers. It also writes `corrected_annotation.csv` in
+   the annotation's format (one reviewer per patient), which you can score against:
+   `--gold evaluation/reviews/corrected_annotation.csv`.
+
+**Sharing.** The page is one self-contained file (plotly.js included) that works with no
+server and no network, so reviewers don't need access to your notebook or its password.
+It contains patient identifiers and clinical text, so share it only inside the secure
+environment, through a folder that the reviewers are approved to use, and return the
+exported CSVs the same way. Don't put it on a public website or send it by ordinary email.

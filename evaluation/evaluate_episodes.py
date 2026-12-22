@@ -31,6 +31,8 @@ matching names and episodes, scoring, and the gold-vs-pipeline viewer
 import argparse
 import hashlib
 import json
+import shutil
+from datetime import datetime
 import re
 import sys
 import warnings
@@ -694,12 +696,66 @@ def build_viewers(jobs, records, gold, args, out):
     print(f"\nBuilding the viewer for {len(ids):,} patients ...")
     snippets = {} if args.no_snippets else viewer.read_snippets(
         args.input, rec['row_id'].tolist(), args.snippet_col, args.snippet_chars)
+    built = datetime.now().strftime('%Y-%m-%d %H:%M')
+    order = (f"random sample (seed {args.sample_seed})" if args.plot_sample else "lowest episode F1 first")
+    pages = []
     for j in jobs:
         payload = viewer.build_payload(j['ids'], rec, gold, j['pred'], snippets)
-        sub = (f"{len(j['ids'])} patients, lowest episode F1 first · pipeline penalty <b>{j['tag']}</b> · "
-               f"human annotation: {Path(args.gold).name}")
-        viewer.write_viewer(out / f"timelines_{j['tag']}.html", payload, j['ids'],
-                            {'sub': sub, 'snippets': bool(snippets), 'tag': j['tag']})
+        sub = (f"{len(j['ids'])} patients, {order} · pipeline <b>{j['tag']}</b> · "
+               f"human annotation: {Path(args.gold).name} · built {built}")
+        path = out / f"timelines_{j['tag']}.html"
+        viewer.write_viewer(path, payload, j['ids'],
+                            {'sub': sub, 'snippets': bool(snippets), 'tag': j['tag'], 'built': built})
+        pages.append((path, j))
+    if args.review_package:
+        write_review_package(pages, out, built, order, args)
+
+
+REVIEWER_README = """Episode review
+==============
+
+Open {page} in a web browser (Chrome, Edge or Firefox). It works offline and
+needs no installation or password.
+
+1. Type your initials in the Reviewer box.
+2. For each patient, check the red bars on the timeline: each is one annotated
+   medication episode, left edge = start, right edge = end (dashed = no stop
+   date). The algorithm's episodes are hidden at first; tick "show algorithm
+   episodes" to compare. Click a dot to read its note.
+   - Change dates: drag a red bar's left edge (start) or right edge (end); drag its middle to move it.
+   - Add an episode: press "Add episode", then drag along the drug's row from start to end.
+   - Split an episode: press "Add episode", then click inside the bar where the new episode starts.
+   - Remove an episode: "remove" in the list under the plot.
+   - Exact dates: type them in the list under the plot.
+   "How to review" on the page explains each step.
+3. When a patient is done, tick "I have reviewed this patient".
+4. Press "Export CSV" regularly and when you finish, and put the downloaded
+   episode_review_<initials>_<date>.csv file in the returned/ folder.
+   Your work is also kept in your browser; "Import CSV" continues from an
+   exported file, for example on another computer.
+
+This page contains patient identifiers and clinical text. Keep it, and the
+exported files, inside the secure environment.
+
+Page built {built}: {n} patients, {order}.  The list is in patients.csv.
+"""
+
+
+def write_review_package(pages, out, built, order, args):
+    """
+    A folder (and a zip of it) to put in a shared folder for reviewers: the page,
+    instructions, the list of patients it contains, and returned/ for their exports.
+    """
+    stamp = built.replace(' ', '_').replace(':', '')
+    for path, j in pages:
+        pkg = out / f"review_package_{j['tag']}_{stamp}"
+        (pkg / 'returned').mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, pkg / path.name)
+        pd.DataFrame({'brcid': j['ids']}).to_csv(pkg / 'patients.csv', index=False)
+        (pkg / 'HOW_TO_REVIEW.txt').write_text(
+            REVIEWER_README.format(page=path.name, built=built, n=len(j['ids']), order=order), encoding='utf-8')
+        zip_path = shutil.make_archive(str(pkg), 'zip', root_dir=out, base_dir=pkg.name)
+        print(f"  review package: {pkg}/ and {Path(zip_path).name}")
 
 
 # ---------------------------------------------------------------------------
@@ -756,6 +812,12 @@ def parse_args():
     a.add_argument('--plot-n', type=int, default=50,
                    help='viewer: the N patients with the lowest episode F1 (0 = no viewer)')
     a.add_argument('--plot-ids', nargs='*', help='viewer: also these brcids')
+    a.add_argument('--plot-sample', type=int, default=0,
+                   help='viewer: a random sample of N scored patients instead of the lowest-F1 ones '
+                        '(an unbiased set for clinicians to review)')
+    a.add_argument('--sample-seed', type=int, default=0, help='viewer: seed for --plot-sample')
+    a.add_argument('--review-package', action='store_true',
+                   help='viewer: also write a folder and zip for reviewers (page, instructions, patient list)')
     a.add_argument('--plot-all', action='store_true',
                    help='viewer: every scored patient (large page; consider --no-snippets)')
     a.add_argument('--no-snippets', action='store_true', help='viewer: leave the snippet text out')
@@ -891,12 +953,19 @@ def main():
                 pd.crosstab(pp['first_drug_gold'].fillna('-'), pp['first_drug_pred'].fillna('(none)'),
                             rownames=['gold_first'], colnames=['pred_first']).to_csv(
                     out / f'first_drug_confusion_{tag}.csv')
-                if kind == 'pipeline' and (args.plot_n or args.plot_ids or args.plot_all):
-                    worst = pp.sort_values(['ep_f1_overlap', 'n_gold_dated'], ascending=[True, False])
-                    n = len(worst) if args.plot_all else args.plot_n
+                if kind == 'pipeline' and (args.plot_n or args.plot_ids or args.plot_all or args.plot_sample):
+                    if args.plot_sample:   # the same patients for every system with the same seed
+                        pool = sorted(pp['patient_id'])
+                        rng = np.random.default_rng(args.sample_seed)
+                        chosen = rng.choice(pool, size=min(args.plot_sample, len(pool)), replace=False)
+                        picked = sorted(chosen.tolist())
+                    else:
+                        worst = pp.sort_values(['ep_f1_overlap', 'n_gold_dated'], ascending=[True, False])
+                        n = len(worst) if args.plot_all else args.plot_n
+                        picked = worst['patient_id'].head(n).tolist()
                     extra = [i for i in norm_id(pd.Series(args.plot_ids or [], dtype=str)).tolist()
                              if i in set(common)]
-                    ids = list(dict.fromkeys(worst['patient_id'].head(n).tolist() + extra))
+                    ids = list(dict.fromkeys(picked + extra))
                     viewer_jobs.append(dict(tag=tag, ids=ids, pred=pred))
 
     build_viewers(viewer_jobs, records, gold, args, out)

@@ -4,4 +4,5 @@
 !.gitignore
 !evaluate_episodes.py
 !viewer.py
+!collect_reviews.py
 !README.md
