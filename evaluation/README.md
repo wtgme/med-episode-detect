@@ -57,7 +57,7 @@ The evaluation does not reimplement any pipeline step. It calls `episode_pipe.py
 |---|---|
 | Record date parsing | `episode_pipe.parse_dates` |
 | Date window | `episode_pipe.filter_dates` |
-| Dose filter, route suffix, >5 records rule, sorting | `episode_pipe.load_data` (given a DataFrame) |
+| Dose filter, route suffix, >5 records rule (single-drug patients kept), sorting | `episode_pipe.load_data` (given a DataFrame) |
 | PELT segmentation, boundary correction, polypharmacy | `episode_pipe.run_detection` |
 | Removing `_Oral` / `_LAI` before comparing names | `episode_pipe.strip_route_suffix` |
 | Defaults for penalty, min_size, kernel and filters | `episode_pipe.CONFIG` |

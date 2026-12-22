@@ -230,9 +230,18 @@ def load_data(data_file, require_dose=True, route_suffix=False, date_from=None, 
     if route_suffix:
         df = add_route_suffix(df, 'drug_name')
 
-    # Retain only patients with more than 5 records (enough signal for change-point detection)
-    pc = df.groupby('patient_id').size().reset_index(name='count')
-    df = df[df['patient_id'].isin(pc[pc['count'] > 5]['patient_id'])]
+    # Retain patients with more than 5 records (enough signal for change-point
+    # detection), and patients with a single medication at any record count:
+    # with one drug there is no change point to find, and their whole record is
+    # one episode (see medication_timelines_improved).  Patients with several
+    # drugs and <= 5 records are still left out.
+    pc = df.groupby('patient_id')['drug_name'].agg(count='size', n_drugs=lambda s: s.nunique(dropna=False))
+    keep = pc.index[(pc['count'] > 5) | (pc['n_drugs'] == 1)]
+    print(f"patients kept: {len(keep):,} of {len(pc):,} "
+          f"({int(((pc['count'] <= 5) & (pc['n_drugs'] == 1)).sum()):,} with <= 5 records and a single "
+          f"medication; {int(((pc['count'] <= 5) & (pc['n_drugs'] != 1)).sum()):,} with <= 5 records "
+          f"and several medications left out)")
+    df = df[df['patient_id'].isin(keep)]
     df = df.sort_values(['patient_id', 'date']).reset_index(drop=True)
 
     print(df.shape, df['patient_id'].nunique())
@@ -458,18 +467,20 @@ def medication_timelines_improved(patient_id, penalty=None, min_size=2, kernel='
     signal2 = np.array(dg['drug_name'])
     dates = np.array(dg['date'])
 
-    # Adaptive jump: 0.1% of signal length, minimum 1
-    jump = max(1, int(len(signal) * 0.001))
-    algo = rpt.Pelt(model=kernel, jump=jump, min_size=min_size).fit(signal)
+    single_med = dg['drug_name'].nunique(dropna=False) == 1
+    if not single_med:
+        # Adaptive jump: 0.1% of signal length, minimum 1
+        jump = max(1, int(len(signal) * 0.001))
+        algo = rpt.Pelt(model=kernel, jump=jump, min_size=min_size).fit(signal)
 
-    # BIC-style adaptive penalty: scales with signal length so longer records
-    # require stronger evidence to add a breakpoint.  The RBF kernel cost is
-    # already normalised, so var(signal) is not included (it would over-penalise
-    # patients with many different medications).
-    if penalty is None:
-        pen = np.log(len(signal))
-    else:
-        pen = penalty
+        # BIC-style adaptive penalty: scales with signal length so longer records
+        # require stronger evidence to add a breakpoint.  The RBF kernel cost is
+        # already normalised, so var(signal) is not included (it would over-penalise
+        # patients with many different medications).
+        if penalty is None:
+            pen = np.log(len(signal))
+        else:
+            pen = penalty
     # predict() returns segment ends b_1 < ... < b_k = n; segment j is
     # signal[b_{j-1}:b_j] (exclusive end, implicit b_0 = 0).  Prepending 1 and
     # subtracting 1 below gives, for each episode:
@@ -480,7 +491,11 @@ def medication_timelines_improved(patient_id, penalty=None, min_size=2, kernel='
     # inclusive of seg_end_idx so each episode keeps its own last record, and
     # Case 1 of the boundary correction below moves the date off the shared
     # record.
-    breakpoints = [1] + algo.predict(pen=pen)
+    #
+    # A patient with a single medication has a constant signal and no change
+    # point: PELT returns the one segment [n], which is set directly here
+    # because PELT cannot run on fewer than 2 * min_size records.
+    breakpoints = [1, len(signal)] if single_med else [1] + algo.predict(pen=pen)
 
     # Dose averaging uses only rows with a parseable numeric dose (excludes
     # supplementary source).  na=False keeps a blank source_table from
