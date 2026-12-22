@@ -109,7 +109,8 @@ These two values are applied uniformly to all patients. To experiment, edit the
 > signal length (`log(n) ≈ 7` only around n ≈ 1100 records).
 
 A few additional thresholds are currently hard-coded in `episode_pipe.py`: the
-minimum records per patient (`count > 5`), the polypharmacy transition window
+minimum records per patient (`count > 5`; patients with a single medication are
+kept at any count and get one episode spanning their record), the polypharmacy transition window
 (`transition_window = 14` days), and the concurrent-therapy mention threshold
 (`min_mentions`). Adjust these directly in the source if needed.
 
