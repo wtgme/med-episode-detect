@@ -268,16 +268,16 @@ def load_input(path, keep_status=None, keep_tense=None):
     return out[keep_cols]
 
 
-def load_gold(path, dayfirst):
+def load_gold(path, dayfirst, extra_cols=()):
     print(f"\nReading human annotation: {path}")
     g = pd.read_csv(path, sep=None, engine='python', dtype=str,
                     na_values=NULL_TOKENS, keep_default_na=True)
     cols = {c.strip().lower(): c for c in g.columns}
-    missing = [c for c in GOLD_COLS if c.lower() not in cols]
+    missing = [c for c in list(GOLD_COLS) + list(extra_cols) if c.lower() not in cols]
     if missing:
         sys.exit(f"Annotation file is missing columns {missing}; found {list(g.columns)}")
-    g = g[[cols[c.lower()] for c in GOLD_COLS]]
-    g.columns = GOLD_COLS
+    g = g[[cols[c.lower()] for c in list(GOLD_COLS) + list(extra_cols)]]
+    g.columns = list(GOLD_COLS) + [f'x:{c}' for c in extra_cols]
     g = g[g['brcid'].notna()].copy()
     print(f"  {len(g):,} episodes, {g['brcid'].nunique():,} patients")
     for c in ('DRUG', 'START_DATE', 'STOP_DATE'):
@@ -291,6 +291,7 @@ def load_gold(path, dayfirst):
         'stop_raw': g['STOP_DATE'],
         'start': parse_gold_dates(g['START_DATE'], dayfirst, 'gold START_DATE'),
         'stop': parse_gold_dates(g['STOP_DATE'], dayfirst, 'gold STOP_DATE'),
+        **{f'x:{c}': g[f'x:{c}'] for c in extra_cols},
     })
     out = out.sort_values(['patient_id', 'order', 'start'], na_position='last').reset_index(drop=True)
     print(f"  START_DATE missing: {out['start'].isna().sum():,}   "
@@ -375,16 +376,82 @@ def record_spans(records, args):
 # ---------------------------------------------------------------------------
 # Evaluation scopes
 # ---------------------------------------------------------------------------
-def common_windows(gold, rec_span):
+def followup_ends(gold, args):
+    """
+    Per patient: the date annotated follow-up ended, or None when no option is set.
+      --followup-end-col COL                     the date in COL
+      --followup-start-col COL --followup-months N   the date in COL plus N months
+    Dates are read like the other annotation dates (Excel serials, UTC suffixes).
+    """
+    if args.followup_end_col:
+        col, label = args.followup_end_col, f"follow-up end ({args.followup_end_col})"
+        d = parse_gold_dates(gold[f'x:{col}'], args.gold_dayfirst, label)
+        how = f"the date in {col}"
+    elif args.followup_start_col:
+        col = args.followup_start_col
+        d = parse_gold_dates(gold[f'x:{col}'], args.gold_dayfirst, f"follow-up start ({col})")
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            d = d + pd.DateOffset(months=args.followup_months)
+        how = f"{col} + {args.followup_months} months"
+    else:
+        return None, None
+
+    ok = d.notna()
+    if ok.any() and (d[ok].dt.year < 1990).mean() > 0.5:
+        sys.exit(f"Column {col!r} does not look like dates (e.g. {gold.loc[ok, f'x:{col}'].head(3).tolist()}). "
+                 f"If it is a flag or a number of months, use --followup-start-col with --followup-months.")
+    per = pd.DataFrame({'patient_id': gold['patient_id'], 'cap': d}).dropna()
+    n_diff = int((per.groupby('patient_id')['cap'].nunique() > 1).sum())
+    if n_diff:
+        print(f"  WARNING: {n_diff} patients have more than one follow-up end; using the latest")
+    cap = per.groupby('patient_id')['cap'].max()
+    n_pat = gold['patient_id'].nunique()
+    print(f"  follow-up end = {how}: known for {len(cap):,} of {n_pat:,} patients "
+          f"(the rest are not capped). Examples: "
+          + ', '.join(f"{p} -> {c:%Y-%m-%d}" for p, c in cap.head(3).items()))
+    return cap, how
+
+
+def common_windows(gold, rec_span, cap=None):
     """
     Per patient: the period covered by BOTH sources =
-    [max(first record, first gold start), min(last record, last gold end)].
+    [max(first record, first gold start), min(last record, last gold end)],
+    ending no later than the annotation's follow-up end when one is given.
     """
     gd = gold[gold['dated']].groupby('patient_id').agg(g_lo=('start', 'min'), g_hi=('end', 'max'))
     w = gd.join(rec_span, how='inner')
     w['lo'] = w[['g_lo', 'r_lo']].max(axis=1)
     w['hi'] = w[['g_hi', 'r_hi']].min(axis=1)
+    if cap is not None:
+        w['hi'] = w[['hi']].join(cap.rename('cap')).min(axis=1)
     return w[w['lo'] <= w['hi']][['lo', 'hi']]
+
+
+def gap_baseline(aps, gap_days, min_mentions):
+    """
+    Simple reference method on the same preprocessed records the pipeline sees:
+    each drug's mentions form one episode until there is no mention of that
+    drug for more than `gap_days`; episodes with fewer than `min_mentions`
+    mentions are dropped.  Drugs are handled independently, so episodes of
+    different drugs may overlap.  Same columns as episode_pipe.run_detection().
+    """
+    d = aps[['patient_id', 'drug_name', 'date']].dropna().sort_values(
+        ['patient_id', 'drug_name', 'date'], kind='stable')
+    gap = d.groupby(['patient_id', 'drug_name'], sort=False)['date'].diff().dt.days
+    new = gap.isna() | (gap > gap_days)
+    d = d.assign(ep=new.cumsum().values, gap_in=gap.where(~new))
+    eps = d.groupby('ep', sort=False).agg(
+        patient_id=('patient_id', 'first'), medication=('drug_name', 'first'),
+        date=('date', 'min'), end_date=('date', 'max'), n_mentions=('date', 'size'),
+        max_gap_days=('gap_in', 'max'))
+    eps = eps[eps['n_mentions'] >= min_mentions].copy()
+    eps['max_gap_days'] = eps['max_gap_days'].fillna(0)
+    eps = eps.sort_values(['patient_id', 'date', 'medication'])
+    eps['order'] = eps.groupby('patient_id').cumcount()
+    eps['dose'] = np.nan
+    eps['purity'] = np.nan
+    return eps[ep.EPISODE_COLUMNS].reset_index(drop=True)
 
 
 def apply_scope(df, scope, windows):
@@ -659,6 +726,18 @@ def parse_args():
     a.add_argument('--keep-tense', nargs='*', help='keep only these `tense` values (default: all)')
     a.add_argument('--gold-dayfirst', action=argparse.BooleanOptionalAction, default=True,
                    help='parse ambiguous gold dates as DD/MM/YYYY (default on)')
+    a.add_argument('--baseline-gaps', nargs='*', type=int, default=[90],
+                   help='gap baseline(s) to score alongside the pipeline: a drug\'s mentions form one '
+                        'episode until a gap of more than G days (default 90; give no value to skip)')
+    a.add_argument('--baseline-min-mentions', type=int, default=2,
+                   help='gap baseline: drop episodes with fewer mentions (default 2)')
+    a.add_argument('--followup-end-col',
+                   help='annotation column holding the date annotated follow-up ended (e.g. month_24_cap); '
+                        'caps the scored period and NULL stops')
+    a.add_argument('--followup-start-col',
+                   help='annotation column holding the follow-up start date (e.g. accepted_date); '
+                        'use with --followup-months')
+    a.add_argument('--followup-months', type=int, help='follow-up length in months after --followup-start-col')
     a.add_argument('--null-stop', choices=['next_start', 'censor'], default='next_start',
                    help='how a NULL STOP_DATE is filled for overlap metrics (see README)')
     a.add_argument('--drug-map', help='optional CSV with columns raw_name,normalised to override name mapping')
@@ -689,6 +768,12 @@ def main():
         p = p.lower()
         penalties.append(ep.CONFIG['penalty'] if p == 'config' else None if p == 'none' else float(p))
     penalties = list(dict.fromkeys(penalties))
+    baseline_gaps = list(dict.fromkeys(args.baseline_gaps or []))
+    if args.followup_end_col and (args.followup_start_col or args.followup_months):
+        sys.exit("Use either --followup-end-col, or --followup-start-col with --followup-months, not both.")
+    if bool(args.followup_start_col) != (args.followup_months is not None):
+        sys.exit("--followup-start-col and --followup-months go together.")
+    extra_cols = [c for c in (args.followup_end_col, args.followup_start_col) if c]
 
     overrides = None
     if args.drug_map:
@@ -697,7 +782,7 @@ def main():
     NORMALISER = DrugNormaliser(overrides)
 
     # ---- Load both sources and restrict to common patients ----------------
-    gold = load_gold(args.gold, args.gold_dayfirst)
+    gold = load_gold(args.gold, args.gold_dayfirst, extra_cols)
     records = load_input(args.input, args.keep_status, args.keep_tense)
 
     common = sorted(set(gold['patient_id']) & set(records['patient_id']))
@@ -713,8 +798,12 @@ def main():
 
     gold['drug'] = [NORMALISER(x, 'gold') for x in gold['drug_raw']]
     rec_span = record_spans(records, args)
-    gold = fill_gold_ends(gold, rec_span['r_hi'], args.null_stop)
-    windows = common_windows(gold, rec_span)
+    cap, cap_how = followup_ends(gold, args)
+    censor = rec_span['r_hi']
+    if cap is not None:   # an episode still ongoing is known only up to the end of follow-up
+        censor = pd.concat([censor, cap.rename('cap')], axis=1).min(axis=1)
+    gold = fill_gold_ends(gold, censor, args.null_stop)
+    windows = common_windows(gold, rec_span, cap)
     print(f"  {len(windows):,} patients have a period covered by both sources (common window)")
 
     aps = run_pipeline_preprocessing(records, args)
@@ -724,15 +813,22 @@ def main():
 
     run_cfg = dict(min_size=args.min_size, kernel=args.kernel, require_dose=args.require_dose,
                    route_suffix=args.route_suffix, date_from=args.date_from, date_to=args.date_to,
-                   null_stop=args.null_stop,
+                   null_stop=args.null_stop, followup_end=cap_how,
+                   baseline_min_mentions=args.baseline_min_mentions,
                    keep_status=args.keep_status, keep_tense=args.keep_tense)
     summaries, viewer_jobs = [], []
 
-    for pen in penalties:
-        tag = penalty_tag(pen)
-        print(f"\n=== Running episode_pipe with penalty={tag} ===")
-        pred, _, _ = ep.run_detection(aps, penalty=pen, min_size=args.min_size,
+    systems = [('pipeline', p) for p in penalties] + [('baseline', g) for g in baseline_gaps]
+    for kind, param in systems:
+        if kind == 'pipeline':
+            tag = penalty_tag(param)
+            print(f"\n=== Running episode_pipe with penalty={tag} ===")
+            pred, _, _ = ep.run_detection(aps, penalty=param, min_size=args.min_size,
                                           kernel=args.kernel, workers=args.workers)
+        else:
+            tag = f'baseline_gap{param}'
+            print(f"\n=== Gap baseline: new episode after more than {param} days without a mention ===")
+            pred = gap_baseline(aps, param, args.baseline_min_mentions)
         pred = pred.sort_values(['patient_id', 'order']).reset_index(drop=True)
         pred.to_csv(out / f'predicted_episodes_{tag}.csv', index=False)
         pred['start'] = pd.to_datetime(pred['date']).dt.normalize()
@@ -753,7 +849,7 @@ def main():
             for subset, mask in [('all_common', np.ones(len(pp), bool)), ('with_prediction', pp['has_prediction'].values)]:
                 sub_pp = pp[mask]
                 sub_pairs = pairs[pairs['patient_id'].isin(sub_pp['patient_id'])]
-                s = dict(penalty=tag, scope=scope, subset=subset)
+                s = dict(system=tag, penalty=tag if kind == 'pipeline' else '', scope=scope, subset=subset)
                 s.update(aggregate(sub_pp, sub_pairs, tols, args.bootstrap))
                 s.update(run_cfg)
                 summaries.append(s)
@@ -763,7 +859,7 @@ def main():
                 pd.crosstab(pp['first_drug_gold'].fillna('-'), pp['first_drug_pred'].fillna('(none)'),
                             rownames=['gold_first'], colnames=['pred_first']).to_csv(
                     out / f'first_drug_confusion_{tag}.csv')
-                if args.plot_n or args.plot_ids or args.plot_all:
+                if kind == 'pipeline' and (args.plot_n or args.plot_ids or args.plot_all):
                     worst = pp.sort_values(['ep_f1_overlap', 'n_gold_dated'], ascending=[True, False])
                     n = len(worst) if args.plot_all else args.plot_n
                     extra = [i for i in norm_id(pd.Series(args.plot_ids or [], dtype=str)).tolist()
@@ -775,12 +871,14 @@ def main():
     NORMALISER.report().to_csv(out / 'drug_name_mapping.csv', index=False)
     summary = pd.DataFrame(summaries)
     summary.to_csv(out / 'summary.csv', index=False)
-    report = make_report(summary, tols, len(common), only_gold, only_input, out)
+    report = make_report(summary, tols, len(common), only_gold, only_input, out, cap_how,
+                         baseline_gaps, args.baseline_min_mentions)
     (out / 'report.txt').write_text(report, encoding='utf-8')
     print('\n' + report)
 
 
-def make_report(summary, tols, n_common, only_gold, only_input, out):
+def make_report(summary, tols, n_common, only_gold, only_input, out, cap_how=None,
+                baseline_gaps=(), baseline_min=2):
     def f(x, kind):
         if isinstance(x, str):
             return x
@@ -818,17 +916,23 @@ def make_report(summary, tols, n_common, only_gold, only_input, out):
     ]
     lines = ["EVALUATION OF episode_pipe AGAINST HUMAN ANNOTATION", "=" * 64,
              f"Common patients: {n_common:,}  (only in annotation: {only_gold:,}; "
-             f"only in records: {only_input:,})", ""]
+             f"only in records: {only_input:,})"]
+    if cap_how:
+        lines.append(f"Scored period ends at the annotation's follow-up end: {cap_how}")
+    if baseline_gaps:
+        lines.append("baseline_gapG = reference method, not the pipeline: each drug's mentions form one "
+                     f"episode until a gap of more than G days (episodes need >= {baseline_min} mentions)")
+    lines.append('')
     w = max(len(r[0]) for r in rows) + 2
     for scope in SCOPES:
-        t = summary[(summary['scope'] == scope) & (summary['subset'] == 'all_common')].set_index('penalty')
+        t = summary[(summary['scope'] == scope) & (summary['subset'] == 'all_common')].set_index('system')
         desc = ("episodes clipped to the period covered by both sources" if scope == 'common_window'
                 else "all episodes, no clipping")
         lines.append(f"Scope: {scope} ({desc})")
-        lines.append(' ' * w + ''.join(f"{c:>14}" for c in t.index))
+        lines.append(' ' * w + ''.join(f"{c:>17}" for c in t.index))
         for label, key, kind in rows:
             if key in t.columns:
-                lines.append(f"{label:<{w}}" + ''.join(f"{f(t.at[c, key], kind):>14}" for c in t.index))
+                lines.append(f"{label:<{w}}" + ''.join(f"{f(t.at[c, key], kind):>17}" for c in t.index))
         lines.append('')
     lines.append(f"All metrics, incl. the 'with_prediction' patient subset: {out / 'summary.csv'}")
     return '\n'.join(lines)
