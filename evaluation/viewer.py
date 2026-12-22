@@ -125,15 +125,8 @@ def make_patient_figure(pid, rec, gold, pred):
     colour = {m: PALETTE[i % len(PALETTE)] for i, m in enumerate(med_order)}
     shapes, traces = [], []
 
-    # 1. human-annotated boundaries, on the episode's own drug row
-    for g in gold.itertuples(index=False):
-        if pd.isna(g.drug):
-            continue
-        y = y_of[g.drug]
-        for d in (g.start, g.stop):
-            if pd.notna(d):
-                shapes.append(dict(type='line', x0=d, x1=d, y0=y - 0.45, y1=y + 0.45,
-                                   line=dict(color='red', width=2), layer='above'))
+    # 1. human-annotated boundaries: drawn (and edited) by the page itself, from
+    #    the episode list returned below, so they can be moved during review.
 
     # 2. pipeline episodes, and 3. their largest mention gap
     used = rec[rec['used']]
@@ -199,21 +192,33 @@ def make_patient_figure(pid, rec, gold, pred):
         shapes=shapes, height=max(400, 80 + len(med_order) * 55), template='plotly_white',
         legend=dict(orientation='h', yanchor='bottom', y=1.02, xanchor='right', x=1, font=dict(size=11)),
         margin=dict(l=190, r=20, t=80, b=60), hovermode='closest')
-    return json.loads(fig.to_json()), _episode_items(pred, gold), colour
+    return json.loads(fig.to_json()), _episode_items(pred, gold, rec), colour
 
 
-def _episode_items(pred, gold):
-    """Pipeline and human-annotated episodes as data, for the episode panel and the review."""
+def _episode_items(pred, gold, rec):
+    """
+    Pipeline and human-annotated episodes as data, for the episode panel and the
+    review.  A human episode without a recorded STOP_DATE gets a provisional end
+    (the last mention of its drug before its next episode of that drug), drawn
+    dashed and flagged as not recorded ('ek': False), so it can be edited.
+    """
     items = []
     for p in pred.sort_values('order').to_dict('records'):
         n = int(p['order']) + 1
         items.append({'src': 'pipeline', 'n': n, 'g': _fmt_med(p['drug']), 's': _iso(p['start']),
                       'e': _iso(p['end']), 'm': _metrics_text(p, html=True)})
-    for g in gold.sort_values(['order', 'start'], na_position='last').to_dict('records'):
+    gold = gold.sort_values(['order', 'start'], na_position='last')
+    for g in gold.to_dict('records'):
         raw = g.get('drug_raw')
+        end, known = g['stop'], pd.notna(g['stop'])
+        if not known and pd.notna(g['start']):
+            later = gold.loc[(gold['drug'] == g['drug']) & (gold['start'] > g['start']), 'start']
+            until = later.min() if len(later) else pd.Timestamp.max
+            dates = rec.loc[(rec['drug'] == g['drug']) & (rec['date'] >= g['start']) & (rec['date'] < until), 'date']
+            end = dates.max() if len(dates) else g['start']
         items.append({'src': 'human', 'n': None if pd.isna(g['order']) else float(g['order']),
                       'g': _fmt_med(g['drug']) if pd.notna(g['drug']) else '?',
-                      's': _iso(g['start']), 'e': _iso(g['stop']),
+                      's': _iso(g['start']), 'e': _iso(end), 'ek': bool(known),
                       'raw': raw if isinstance(raw, str) and raw.strip().lower() != str(g['drug']).lower() else ''})
     for it in items:   # stable id of an episode on this page, used by the review
         num = '' if it['n'] is None else f"{it['n']:g}"
@@ -289,12 +294,28 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     select { padding: 7px 11px; border: 1px solid #ccc; border-radius: 6px; font-size: 13px; min-width: 220px; cursor: pointer; }
     button { padding: 7px 15px; background: #3a7bd5; color: white; border: none; border-radius: 6px; cursor: pointer; font-size: 13px; }
     button:hover { background: #2d62ae; }
+    button.ghost { background: #eef2f8; color: #2d62ae; }
+    button.ghost:hover { background: #dde6f3; }
+    button.on { background: #c0392b; color: #fff; }
+    button.small { padding: 2px 8px; font-size: 12px; }
     .badge { background: #3a7bd5; color: white; border-radius: 12px; padding: 2px 10px; font-size: 12px; margin-left: 4px; }
+    input[type=text], input[type=date] { padding: 4px 7px; border: 1px solid #ccc; border-radius: 6px; font-size: 13px; }
+    #rv-status { font-size: 12px; padding: 3px 9px; border-radius: 10px; background: #eee; color: #555; }
+    #rv-status.ok { background: #e3f4ea; color: #176d3b; } #rv-status.err { background: #fde8e6; color: #9b2c22; }
     #plot-container { background: white; border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,0.1); padding: 10px; }
+    .tool { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 13px; padding: 2px 6px 6px; }
+    #hint { color: #2d62ae; font-size: 12px; }
     #episode-panel, #mention-panel { background: white; border-radius: 8px; box-shadow: 0 1px 4px rgba(0,0,0,0.1);
       padding: 14px 20px; margin-top: 14px; font-size: 13px; color: #333; }
-    #episode-panel { line-height: 1.7; }
-    #episode-panel ul { margin: 4px 0 0 18px; padding: 0; }
+    .eps-h { margin: 12px 0 4px; } .eps-h:first-child { margin-top: 0; }
+    .ep { border-left: 4px solid #e6a0a0; padding: 5px 10px; margin: 5px 0; background: #fafbfc; border-radius: 4px;
+          display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .ep.changed { border-left-color: #b9770e; } .ep.added { border-left-color: #1e8a4c; }
+    .ep.removed { border-left-color: #999; color: #888; }
+    .ep.pipe { border-left-color: #b8bff5; display: block; line-height: 1.6; }
+    .chip { font-size: 11px; padding: 1px 7px; border-radius: 9px; background: #eee; color: #555; }
+    .chip.changed { background: #fff1d6; color: #8a5a00; } .chip.added { background: #e3f4ea; color: #176d3b; }
+    .done-row { margin-top: 12px; padding-top: 10px; border-top: 1px solid #eee; display: flex; gap: 12px; align-items: center; }
     .mhead { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
     .mhead select { min-width: 180px; }
     .mn { border-left: 4px solid #ccc; padding: 6px 10px; margin: 6px 0; background: #fafbfc; border-radius: 4px; }
@@ -303,22 +324,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     .mn .tx { margin-top: 4px; font: 12.5px/1.55 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; word-wrap: break-word; color: #2c2c2a; }
     mark { background: #fdf1ba; padding: 0 1px; }
     .muted { color: #888; }
-    button.ghost { background: #eef2f8; color: #2d62ae; }
-    button.ghost:hover { background: #dde6f3; }
-    input[type=text], input[type=date] { padding: 5px 8px; border: 1px solid #ccc; border-radius: 6px; font-size: 13px; }
-    #rv-status { font-size: 12px; padding: 3px 9px; border-radius: 10px; background: #eee; color: #555; }
-    #rv-status.ok { background: #e3f4ea; color: #176d3b; } #rv-status.err { background: #fde8e6; color: #9b2c22; }
-    .eps-h { margin: 10px 0 4px; } .eps-h:first-child { margin-top: 0; }
-    .ep { border-left: 4px solid #dfe5ec; padding: 6px 10px; margin: 6px 0; background: #fafbfc; border-radius: 4px; }
-    .ep.v-correct { border-left-color: #1e8a4c; } .ep.v-dates { border-left-color: #b9770e; }
-    .ep.v-wrong { border-left-color: #c0392b; } .ep.v-unsure { border-left-color: #7f8c8d; }
-    .rv { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-top: 5px; }
-    .rv button { padding: 3px 9px; font-size: 12px; background: #eef2f8; color: #34495e; }
-    .rv button.on { color: #fff; }
-    .rv input[type=text] { flex: 1; min-width: 180px; font-size: 12px; padding: 3px 7px; }
-    .rv input[type=date] { font-size: 12px; padding: 2px 5px; }
-    .done-row { margin-top: 12px; padding-top: 10px; border-top: 1px solid #eee; display: flex; gap: 12px; align-items: center; }
-    dialog { max-width: 640px; border: none; border-radius: 10px; box-shadow: 0 8px 40px rgba(0,0,0,.3); padding: 18px 24px; font-size: 14px; line-height: 1.5; }
+    dialog { max-width: 660px; border: none; border-radius: 10px; box-shadow: 0 8px 40px rgba(0,0,0,.3); padding: 18px 24px; font-size: 14px; line-height: 1.5; }
   </style>
 </head>
 <body>
@@ -327,9 +333,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   __SUB__
   <span class="badge">Interactive — zoom · pan · hover</span>
   <br><span style="font-size:12px;color:#777">
-    Hover a predicted episode box for its confidence metrics — mentions, purity and largest gap.
-    Flagged values are shown in red. Click a mention to open its snippet below.
-    To review episodes, enter your initials above and see "How to review".
+    Hover a predicted episode box for its confidence metrics. Click a mention to open its snippet below.
+    To correct the human annotation, enter your initials and see "How to review".
   </span>
 </p>
 
@@ -337,7 +342,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <strong style="font-size:13px">Legend:</strong>
   <div class="li"><div class="sw" style="background:rgba(100,100,210,0.3);border:2px solid rgba(100,100,210,0.85);"></div>
     Predicted Episode (box colour = drug)</div>
-  <div class="li"><div class="vl" style="background:red;"></div>Human-Annotated Episode Boundary</div>
+  <div class="li"><div class="vl" style="background:red;"></div>Human-Annotated Episode Boundary (dashed: end not recorded)</div>
   <div class="li"><div style="width:10px;height:10px;border-radius:50%;background:#636efa;opacity:0.85;"></div>Mentions</div>
   <div class="li"><div style="width:20px;height:0;border-top:3px dotted #c0392b;"></div>Mention Gap &gt; __GAP__ days (inside an episode)</div>
 </div>
@@ -345,7 +350,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <div class="controls">
   <label for="who">Reviewer:</label>
   <input type="text" id="who" placeholder="your initials" size="10">
-  <span id="rv-status">enter your initials to start</span>
+  <span id="rv-status">enter your initials to correct the annotation</span>
   <span id="rv-progress" style="color:#666;font-size:13px;"></span>
   <span style="flex:1"></span>
   <button class="ghost" id="rv-help">How to review</button>
@@ -356,17 +361,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
 <dialog id="help">
   <h3 style="margin-top:0">How to review</h3>
-  <p>For each episode, in both lists, check the timeline and the mentions below, then choose:</p>
+  <p>The <b style="color:red">red lines</b> are the human annotation: the start and end of each episode, on that
+     drug's row, joined by a thin red bar. A dashed end line means the annotation has no stop date.
+     The coloured boxes are the algorithm's episodes, shown for reference only. Click a dot to read its snippet.</p>
   <ul>
-    <li><b>✓ correct</b>: the patient was on this drug for about this period.</li>
-    <li><b>dates off</b>: right drug, wrong period. Enter the start and end dates the notes support.</li>
-    <li><b>✗ wrong</b>: the patient was not on this drug then, or this is not a separate episode.</li>
-    <li><b>? unsure</b>: the notes do not settle it. Add a note if you can.</li>
+    <li><b>Move a boundary</b>: click the red line to select it, then drag it.</li>
+    <li><b>Add an episode</b>: press <b>Add line</b>, then drag along the drug's row from the start to the end.</li>
+    <li><b>Split an episode</b> (a new episode starts): press <b>Add line</b>, then click on the row inside it at that date.</li>
+    <li><b>Remove an episode</b>: <b>remove</b> in the list below the plot, or click a red line and the eraser
+        in the plot's toolbar. Erasing the line between two touching episodes joins them.</li>
+    <li><b>Exact dates</b>: type them in the list below the plot.</li>
   </ul>
-  <p>If the patient had an episode that neither list shows, add it under <b>Missing episodes</b>.
-     When you have finished a patient, tick <b>I have reviewed this patient</b>.</p>
-  <p>Your work is saved in this browser only. Use <b>Export CSV</b> regularly and send the file back;
-     <b>Import CSV</b> continues from an exported file, for example on another computer.</p>
+  <p>Leave correct episodes as they are. When a patient is finished, tick <b>I have reviewed this patient</b>
+     (this also records "no change"). Your work is saved in this browser; use <b>Export CSV</b> regularly and
+     return the file. <b>Import CSV</b> continues from an exported file, for example on another computer.</p>
   <p><button id="help-close">Close</button></p>
 </dialog>
 
@@ -378,7 +386,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <span id="pt-counter" style="color:#666;font-size:13px;"></span>
 </div>
 
-<div id="plot-container"><div id="main-plot"></div></div>
+<div id="plot-container">
+  <div class="tool">
+    <button class="ghost small" id="m-move">Move / zoom</button>
+    <button class="ghost small" id="m-add">Add line</button>
+    <span id="hint"></span>
+    <span style="flex:1"></span>
+    <button class="ghost small" id="pt-reset">undo all changes for this patient</button>
+  </div>
+  <div id="main-plot"></div>
+</div>
 <div id="episode-panel"></div>
 <div id="mention-panel">
   <div class="mhead">
@@ -402,23 +419,228 @@ function hl(t, names) {
   var alt = names.filter(Boolean).map(function (n) { return reEsc(esc(n)); }).join('|');
   return alt ? esc(t).replace(new RegExp('(' + alt + ')', 'gi'), '<mark>$1</mark>') : esc(t);
 }
-
-// ------------------------------------------------------------------ review
-var KEY = 'epreview:v1:' + (D.meta.tag || 'page');
-var VERDICTS = [['correct', '✓ correct', '#1e8a4c'], ['dates', 'dates off', '#b9770e'],
-                ['wrong', '✗ wrong', '#c0392b'], ['unsure', '? unsure', '#7f8c8d']];
-var S = (function () { try { var t = localStorage.getItem(KEY); if (t) return JSON.parse(t); } catch (e) {} return {reviewer: '', patients: {}}; })();
+function iso(x) { return String(x).slice(0, 10); }
+function days(a, b) { return Math.round((Date.parse(iso(b)) - Date.parse(iso(a))) / 864e5); }
 function nowIso() { return new Date().toISOString(); }
+
+// ------------------------------------------------------------------ review state
+// S.patients[brcid] = {done, at, eps: [{id, g, s, e, ek, ok, on, os, oe, oek}], removed: [...]}
+//   s/e/ek       current start, end, end recorded?
+//   ok/on/os/oe/oek  the original annotated episode (absent for an added one)
+var KEY = 'epreview:v2:' + (D.meta.tag || 'page');
+var S = (function () { try { var t = localStorage.getItem(KEY); if (t) return JSON.parse(t); } catch (e) {} return {reviewer: '', patients: {}}; })();
+var MODE = 'move', NAMES = [], wired = false, busy = false, seq = 0;
+
 function setStatus(msg, cls) { var el = $('#rv-status'); el.textContent = msg; el.className = cls || ''; }
-function rec(pid) { return S.patients[pid] || (S.patients[pid] = {done: false, items: {}, missing: []}); }
 function save() {
   S.updated = nowIso();
   var ok = false;
   try { localStorage.setItem(KEY, JSON.stringify(S)); ok = true; } catch (e) {}
-  setStatus(ok ? 'saved in this browser · export to send it back' : 'NOT saved in this browser — use Export CSV now', ok ? 'ok' : 'err');
+  if (!ok) setStatus('NOT saved in this browser — use Export CSV now', 'err');
   renderProgress();
 }
 function needWho() { if (S.reviewer) return false; $('#who').focus(); setStatus('enter your initials first', 'err'); return true; }
+function ticks(pid) { return (D.figs[pid].layout.yaxis || {}).ticktext || []; }
+function newId() { seq += 1; return 'n' + Date.now().toString(36) + seq; }
+function origEps(pid) {
+  return (D.episodes[pid] || []).filter(function (it) { return it.src === 'human' && it.s && it.g !== '?'; })
+    .map(function (it, i) {
+      var e = it.e || it.s, ek = it.ek !== false;
+      return {id: 'o' + i, g: it.g, s: it.s, e: e, ek: ek, ok: it.k, on: it.n, os: it.s, oe: e, oek: ek};
+    });
+}
+function epsOf(pid) { return S.patients[pid] ? S.patients[pid].eps : origEps(pid); }
+function edit(pid) {
+  if (needWho()) return null;
+  var st = S.patients[pid] || (S.patients[pid] = {done: false, eps: origEps(pid), removed: []});
+  st.at = nowIso();
+  return st;
+}
+function changeOf(ep) {
+  if (!ep.ok) return 'added';
+  return ep.s === ep.os && ep.e === ep.oe && ep.ek === ep.oek ? 'unchanged' : 'changed';
+}
+function findEp(st, id) { return st.eps.filter(function (e) { return e.id === id; })[0]; }
+function removeEp(st, ep) {
+  st.eps.splice(st.eps.indexOf(ep), 1);
+  if (ep.ok) st.removed.push({g: ep.g, ok: ep.ok, on: ep.on, os: ep.os, oe: ep.oe, oek: ep.oek});
+}
+function after(msg) { if (msg) setStatus(msg, 'ok'); save(); drawPlot(); renderEpisodes(); }
+
+// ------------------------------------------------------------------ timeline
+function drawPlot() {
+  var f = D.figs[cur], tt = ticks(cur), shapes = [], editable = !!S.reviewer;
+  epsOf(cur).forEach(function (ep) {
+    var y = tt.indexOf(ep.g); if (y < 0) return;
+    shapes.push({type: 'rect', x0: ep.s, x1: ep.e, y0: y - 0.47, y1: y - 0.41, fillcolor: 'rgba(220,30,30,0.45)',
+                 line: {width: 0}, layer: 'below', name: 'band:' + ep.id});
+    shapes.push({type: 'line', x0: ep.s, x1: ep.s, y0: y - 0.45, y1: y + 0.45, line: {color: 'red', width: 3},
+                 editable: editable, name: 'ep:' + ep.id + ':s'});
+    shapes.push({type: 'line', x0: ep.e, x1: ep.e, y0: y - 0.45, y1: y + 0.45,
+                 line: {color: 'red', width: 3, dash: ep.ek ? 'solid' : 'dash'}, editable: editable, name: 'ep:' + ep.id + ':e'});
+  });
+  NAMES = shapes.map(function (s) { return s.name; });
+  var layout = JSON.parse(JSON.stringify(f.layout));
+  layout.shapes = shapes;
+  layout.dragmode = MODE === 'add' ? 'drawline' : 'zoom';
+  layout.uirevision = cur;
+  layout.newshape = {line: {color: 'red', width: 3}};
+  busy = true;
+  Plotly.react('main-plot', f.data, layout, {responsive: true, displayModeBar: true, modeBarButtonsToAdd: ['eraseshape']})
+    .then(function () { busy = false; });
+  if (!wired) {
+    wired = true;
+    var el = $('#main-plot');
+    el.on('plotly_click', function (ev) {
+      var pt = ev.points && ev.points[0]; if (!pt || pt.customdata == null || MODE === 'add') return;
+      jumpTo(pt.customdata);
+    });
+    el.on('plotly_relayout', onRelayout);
+  }
+}
+function onRelayout(ev) {
+  if (busy || !ev) return;
+  if (ev.shapes) {                                   // a line was drawn, or one was erased
+    var fresh = ev.shapes.filter(function (s) { return !s.name; });
+    if (fresh.length) return onDraw(fresh[fresh.length - 1]);
+    var now = ev.shapes.map(function (s) { return s.name; });
+    var gone = NAMES.filter(function (n) { return n && n.indexOf('ep:') === 0 && now.indexOf(n) < 0; });
+    if (gone.length) return onErase(gone[0]);
+    return;
+  }
+  var moved = {};                                     // a red line was dragged
+  Object.keys(ev).forEach(function (k) {
+    var m = k.match(/^shapes\[(\d+)\]\.(x0|x1)$/); if (!m) return;
+    var nm = NAMES[+m[1]]; if (!nm || nm.indexOf('ep:') !== 0) return;
+    (moved[nm] = moved[nm] || {})[m[2]] = iso(ev[k]);
+  });
+  var names = Object.keys(moved); if (!names.length) return;
+  var st = edit(cur); if (!st) return drawPlot();
+  names.forEach(function (nm) {
+    var p = nm.split(':'), ep = findEp(st, p[1]), mv = moved[nm]; if (!ep) return;
+    var d = mv.x0 && mv.x1 ? mv.x0 : (mv.x0 || mv.x1);
+    if (p[2] === 's') ep.s = d; else { ep.e = d; ep.ek = true; }
+    if (ep.e < ep.s) { var t = ep.s; ep.s = ep.e; ep.e = t; }
+  });
+  after('boundary moved');
+}
+function onDraw(sh) {
+  var L = $('#main-plot')._fullLayout;
+  if (Math.abs(L.xaxis.d2p(sh.x1) - L.xaxis.d2p(sh.x0)) < 8) return drawPlot();   // a click: see onAddClick
+  var st = edit(cur); if (!st) return drawPlot();
+  var tt = ticks(cur), y = Math.round((sh.y0 + sh.y1) / 2);
+  if (y < 0 || y >= tt.length) { setStatus('draw on a drug\'s row', 'err'); return drawPlot(); }
+  var g = tt[y], a = iso(sh.x0), b = iso(sh.x1);
+  if (a > b) { var t = a; a = b; b = t; }
+  st.eps.push({id: newId(), g: g, s: a, e: b, ek: true});
+  after('episode added: ' + g + ' ' + a + ' → ' + b);
+}
+// In "Add line" mode a plain click on a row splits the episode under it: a new
+// episode starts at that date.  Plotly reports drags, not clicks, so the click
+// is read here and turned into a date and a drug row.
+var downAt = null;
+function onAddClick(ev) {
+  var el = $('#main-plot'), L = el._fullLayout, box = el.querySelector('.nsewdrag');
+  if (!box) return;
+  var r = box.getBoundingClientRect(), px = ev.clientX - r.left, py = ev.clientY - r.top;
+  if (px < 0 || py < 0 || px > r.width || py > r.height) return;
+  var st = edit(cur); if (!st) return;
+  var tt = ticks(cur), y = Math.round(L.yaxis.p2d(py)), d = iso(new Date(L.xaxis.p2d(px)).toISOString());
+  if (y < 0 || y >= tt.length) return;
+  var g = tt[y], ep = st.eps.filter(function (e) { return e.g === g && e.s < d && d < e.e; })[0];
+  if (!ep) { setStatus('click inside an episode to split it, or drag along a row to add one', 'err'); return; }
+  st.eps.push({id: newId(), g: g, s: d, e: ep.e, ek: ep.ek});
+  ep.e = d; ep.ek = true;
+  after('episode split at ' + d);
+}
+$('#main-plot').addEventListener('mousedown', function (ev) { downAt = [ev.clientX, ev.clientY]; }, true);
+$('#main-plot').addEventListener('click', function (ev) {   // Plotly keeps mouseup for itself during a drag
+  if (MODE !== 'add' || !downAt) return;
+  var moved = Math.abs(ev.clientX - downAt[0]) + Math.abs(ev.clientY - downAt[1]);
+  downAt = null;
+  if (moved < 6) onAddClick(ev);
+}, true);
+function onErase(nm) {
+  var st = edit(cur); if (!st) return drawPlot();
+  var p = nm.split(':'), ep = findEp(st, p[1]); if (!ep) return drawPlot();
+  var other = st.eps.filter(function (o) {
+    return o !== ep && o.g === ep.g && (p[2] === 'e' ? o.s === ep.e : o.e === ep.s);
+  })[0];
+  if (other) {                                        // the line between two touching episodes: join them
+    var left = p[2] === 'e' ? ep : other, right = p[2] === 'e' ? other : ep;
+    left.e = right.e; left.ek = right.ek; removeEp(st, right);
+    return after('episodes joined');
+  }
+  removeEp(st, ep);
+  after('episode removed');
+}
+function setMode(m) {
+  MODE = m;
+  $('#m-move').classList.toggle('on', m === 'move'); $('#m-add').classList.toggle('on', m === 'add');
+  $('#hint').textContent = m === 'add' ? 'drag along a row from start to end to add an episode; click inside an episode to split it' : '';
+  if (cur) drawPlot();
+}
+
+// ------------------------------------------------------------------ episode panel
+function renderEpisodes() {
+  var st = S.patients[cur], eps = epsOf(cur).slice().sort(function (a, b) {
+    return a.g < b.g ? -1 : a.g > b.g ? 1 : (a.s < b.s ? -1 : 1); });
+  var h = '<div class="eps-h"><b>Human-annotated episodes</b> <span class="muted" style="font-size:12px">' +
+          'edit on the timeline, or type exact dates here</span></div>';
+  h += eps.length ? eps.map(function (ep) {
+    var c = changeOf(ep);
+    return '<div class="ep ' + c + '"><b style="min-width:120px">' + esc(ep.g) + '</b>' +
+      '<input type="date" data-id="' + ep.id + '" data-f="s" value="' + esc(ep.s) + '"> &rarr; ' +
+      '<input type="date" data-id="' + ep.id + '" data-f="e" value="' + esc(ep.e) + '">' +
+      (ep.ek ? '' : '<span class="muted" style="font-size:12px">end not recorded</span>') +
+      '<span class="chip ' + c + '">' + c + '</span>' +
+      (c === 'changed' ? '<span class="muted" style="font-size:12px">was ' + esc(ep.os) + ' → ' + esc(ep.oe) + '</span>' : '') +
+      '<span style="flex:1"></span><button class="ghost small" data-rm="' + ep.id + '">remove</button></div>';
+  }).join('') : '<span class="muted">No human-annotated episodes.</span>';
+  ((st && st.removed) || []).forEach(function (r, i) {
+    h += '<div class="ep removed"><s>' + esc(r.g) + ' ' + esc(r.os) + ' → ' + esc(r.oe) + '</s> removed' +
+         '<span style="flex:1"></span><button class="ghost small" data-restore="' + i + '">restore</button></div>';
+  });
+  var pipe = (D.episodes[cur] || []).filter(function (it) { return it.src === 'pipeline'; });
+  h += '<div class="eps-h"><b>Predicted episodes</b> <span class="muted" style="font-size:12px">for reference · ' +
+       'mentions = records of this drug in the window · purity = share of the window\'s records that are this drug · ' +
+       'max gap = longest stretch with no mention</span></div>';
+  h += pipe.length ? pipe.map(function (it) {
+    return '<div class="ep pipe"><b>' + esc(it.g) + '</b> ep.' + esc(it.n) + ': ' + esc(it.s || '?') + ' &rarr; ' +
+           esc(it.e || 'ongoing') + (it.m ? '<br><span style="color:#666;font-size:12px">' + it.m + '</span>' : '') + '</div>';
+  }).join('') : '<span class="muted">No predicted episodes.</span>';
+  h += '<div class="done-row"><label><input type="checkbox" id="pt-done"' + (st && st.done ? ' checked' : '') +
+       '> <b>I have reviewed this patient</b></label><button id="next2">Next patient &#8594;</button></div>';
+  $('#episode-panel').innerHTML = h;
+}
+$('#episode-panel').addEventListener('click', function (e) {
+  var t = e.target, st;
+  if (t.id === 'next2') { navigate(1); window.scrollTo(0, 0); return; }
+  if (t.dataset.rm) {
+    st = edit(cur); if (!st) return;
+    var ep = findEp(st, t.dataset.rm); if (ep) { removeEp(st, ep); after('episode removed'); }
+  } else if (t.dataset.restore != null) {
+    st = edit(cur); if (!st) return;
+    var r = st.removed.splice(+t.dataset.restore, 1)[0];
+    st.eps.push({id: newId(), g: r.g, s: r.os, e: r.oe, ek: r.oek, ok: r.ok, on: r.on, os: r.os, oe: r.oe, oek: r.oek});
+    after('episode restored');
+  }
+});
+$('#episode-panel').addEventListener('change', function (e) {
+  var t = e.target, st;
+  if (t.id === 'pt-done') {
+    st = edit(cur); if (!st) { t.checked = false; return; }
+    st.done = t.checked; save(); return;
+  }
+  if (!t.dataset.id || !t.value) return;
+  st = edit(cur); if (!st) return renderEpisodes();
+  var ep = findEp(st, t.dataset.id); if (!ep) return;
+  if (t.dataset.f === 's') ep.s = t.value; else { ep.e = t.value; ep.ek = true; }
+  if (ep.e < ep.s) { var x = ep.s; ep.s = ep.e; ep.e = x; }
+  after('dates updated');
+});
+
+// ------------------------------------------------------------------ progress, export, import
 function renderProgress() {
   var done = ids.filter(function (b) { return S.patients[b] && S.patients[b].done; }).length;
   $('#rv-progress').textContent = done + ' of ' + ids.length + ' patients reviewed';
@@ -428,103 +650,31 @@ function renderProgress() {
     sel.options[i].textContent = 'Patient ' + b + (S.patients[b] && S.patients[b].done ? '  ✓' : '');
   }
 }
-function drugsOf(pid) {
-  var out = [];
-  (D.episodes[pid] || []).concat(D.mentions[pid] || []).forEach(function (x) { if (x.g && out.indexOf(x.g) < 0) out.push(x.g); });
-  return out.sort();
-}
-function epHTML(it, r) {
-  var v = r.v || '', d = it.s || '?', e = it.e || (it.src === 'pipeline' ? 'ongoing' : 'NULL');
-  var h = '<div class="ep' + (v ? ' v-' + v : '') + '"><b>' + esc(it.g) + '</b>' + (it.n != null ? ' ep.' + esc(it.n) : '') +
-          ': ' + esc(d) + ' &rarr; ' + esc(e) + (it.raw ? ' <span class="muted">(' + esc(it.raw) + ')</span>' : '') +
-          (it.m ? '<br><span style="color:#666;font-size:12px">' + it.m + '</span>' : '') + '<div class="rv">';
-  VERDICTS.forEach(function (x) {
-    h += '<button data-k="' + esc(it.k) + '" data-v="' + x[0] + '" class="' + (v === x[0] ? 'on' : '') + '"' +
-         (v === x[0] ? ' style="background:' + x[2] + '"' : '') + '>' + x[1] + '</button>';
-  });
-  if (v === 'dates') {
-    h += '<span class="muted">should be</span><input type="date" data-k="' + esc(it.k) + '" data-f="cs" value="' + esc(r.cs || it.s || '') + '">' +
-         '&rarr;<input type="date" data-k="' + esc(it.k) + '" data-f="ce" value="' + esc(r.ce || it.e || '') + '">';
-  }
-  h += '<input type="text" data-k="' + esc(it.k) + '" data-f="note" placeholder="note (optional)" value="' + esc(r.note || '') + '">';
-  return h + '</div></div>';
-}
-function renderEpisodes() {
-  var eps = D.episodes[cur] || [], st = S.patients[cur] || {items: {}, missing: []}, h = '';
-  [['pipeline', 'Predicted episodes', ' <span style="color:#888;font-size:12px">mentions = records of this drug in the window · ' +
-     'purity = share of the window\'s records that are this drug · max gap = longest stretch with no mention</span>'],
-   ['human', 'Human-annotated episodes', '']].forEach(function (sec) {
-    var list = eps.filter(function (it) { return it.src === sec[0]; });
-    h += '<div class="eps-h"><b>' + sec[1] + ':</b>' + sec[2] + '</div>';
-    h += list.length ? list.map(function (it) { return epHTML(it, st.items[it.k] || {}); }).join('')
-                     : '<span class="muted">No ' + sec[1].toLowerCase() + '.</span>';
-  });
-  h += '<div class="eps-h"><b>Missing episodes</b> <span class="muted" style="font-size:12px">episodes neither list shows</span></div>';
-  (st.missing || []).forEach(function (m, i) {
-    h += '<div class="ep v-dates"><b>' + esc(m.drug) + '</b>: ' + esc(m.s || '?') + ' &rarr; ' + esc(m.e || '?') +
-         (m.note ? ' <span class="muted">— ' + esc(m.note) + '</span>' : '') +
-         ' <button class="ghost" data-del="' + i + '" style="padding:2px 8px;font-size:12px">remove</button></div>';
-  });
-  h += '<div class="rv"><select id="ms-drug" style="min-width:160px">' +
-       drugsOf(cur).map(function (g) { return '<option>' + esc(g) + '</option>'; }).join('') + '</select>' +
-       '<input type="date" id="ms-s"> &rarr; <input type="date" id="ms-e">' +
-       '<input type="text" id="ms-note" placeholder="note (optional)"><button class="ghost" id="ms-add">add</button></div>';
-  h += '<div class="done-row"><label><input type="checkbox" id="pt-done"' + (st.done ? ' checked' : '') +
-       '> <b>I have reviewed this patient</b></label><button id="next2">Next patient &#8594;</button></div>';
-  $('#episode-panel').innerHTML = h;
-}
-$('#episode-panel').addEventListener('click', function (e) {
-  var t = e.target;
-  if (t.id === 'next2') { navigate(1); window.scrollTo(0, 0); return; }
-  if (t.dataset.v || t.dataset.del != null || t.id === 'ms-add') { if (needWho()) return; }
-  var st = rec(cur);
-  if (t.dataset.v) {
-    var r = st.items[t.dataset.k] || (st.items[t.dataset.k] = {});
-    r.v = r.v === t.dataset.v ? '' : t.dataset.v; r.at = nowIso();
-    save(); renderEpisodes();
-  } else if (t.dataset.del != null) {
-    st.missing.splice(+t.dataset.del, 1); save(); renderEpisodes();
-  } else if (t.id === 'ms-add') {
-    var m = {drug: $('#ms-drug').value, s: $('#ms-s').value, e: $('#ms-e').value, note: $('#ms-note').value, at: nowIso()};
-    if (!m.s && !m.e) { setStatus('give at least a start or an end date', 'err'); return; }
-    st.missing.push(m); save(); renderEpisodes();
-  }
-});
-$('#episode-panel').addEventListener('change', function (e) {
-  var t = e.target;
-  if (t.id === 'pt-done') { if (needWho()) { t.checked = false; return; } rec(cur).done = t.checked; save(); return; }
-  if (!t.dataset.f) return;
-  if (needWho()) return;
-  var r = rec(cur).items[t.dataset.k] || (rec(cur).items[t.dataset.k] = {});
-  r[t.dataset.f] = t.value; r.at = nowIso(); save();
-});
-$('#who').addEventListener('change', function () { S.reviewer = this.value.trim(); save(); });
-
-var COLS = ['reviewer', 'brcid', 'source', 'drug', 'episode', 'start', 'end', 'verdict',
-            'corrected_start', 'corrected_end', 'note', 'patient_reviewed', 'saved_at'];
+var COLS = ['reviewer', 'brcid', 'drug', 'start', 'end', 'end_recorded', 'change', 'original_episode',
+            'original_start', 'original_end', 'original_end_recorded', 'patient_reviewed', 'saved_at', 'page', 'page_built'];
 function csvCell(v) { v = v == null ? '' : String(v); return /[",\n\r]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; }
+function yn(b) { return b ? 'yes' : 'no'; }
 function exportCsv() {
   if (needWho()) return;
-  var rows = [COLS.join(',')];
-  ids.forEach(function (pid) {
-    var st = S.patients[pid]; if (!st) return;
-    var done = st.done ? 'yes' : 'no';
-    (D.episodes[pid] || []).forEach(function (it) {
-      var r = st.items[it.k] || {};
-      rows.push([S.reviewer, pid, it.src, it.g, it.n, it.s, it.e, r.v, r.v === 'dates' ? (r.cs || it.s) : '', r.v === 'dates' ? (r.ce || it.e) : '',
-                 r.note, done, r.at].map(csvCell).join(','));
+  var rows = [COLS.join(',')], n = 0;
+  // every patient reviewed in this browser, whichever page it was on
+  Object.keys(S.patients).sort().forEach(function (pid) {
+    var st = S.patients[pid], tail = [yn(st.done), st.at, D.meta.tag, D.meta.built];
+    function push(r) { rows.push([S.reviewer, pid].concat(r, tail).map(csvCell).join(',')); }
+    st.eps.forEach(function (ep) {
+      push([ep.g, ep.s, ep.e, yn(ep.ek), changeOf(ep), ep.ok ? ep.on : '', ep.ok ? ep.os : '', ep.ok ? ep.oe : '', ep.ok ? yn(ep.oek) : '']);
     });
-    (st.missing || []).forEach(function (m) {
-      rows.push([S.reviewer, pid, 'missing', m.drug, '', m.s, m.e, 'missing', '', '', m.note, done, m.at].map(csvCell).join(','));
-    });
+    st.removed.forEach(function (r) { push([r.g, '', '', '', 'removed', r.on, r.os, r.oe, yn(r.oek)]); });
+    if (!st.eps.length && !st.removed.length) push(['', '', '', '', 'none', '', '', '', '']);
+    n += 1;
   });
   var a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([rows.join('\n') + '\n'], {type: 'text/csv'}));
-  a.download = 'episode_review_' + S.reviewer.replace(/[^A-Za-z0-9_-]/g, '_') + '_' + (D.meta.tag || 'page') + '_' +
-               new Date().toISOString().slice(0, 10) + '.csv';
+  a.download = 'episode_review_' + S.reviewer.replace(/[^A-Za-z0-9_-]/g, '_') + '_' +
+               new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-') + '.csv';
   document.body.appendChild(a); a.click();
   setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 500);
-  setStatus('exported ' + (rows.length - 1) + ' rows', 'ok');
+  setStatus('exported ' + n + ' patients', 'ok');
 }
 function parseCsv(text) {
   var rows = [], row = [], f = '', q = false;
@@ -540,48 +690,31 @@ function parseCsv(text) {
   return rows;
 }
 function importCsv(text) {
-  var rows = parseCsv(text.replace(/^\ufeff/, '')), head = rows.shift() || [], n = 0;
-  var ix = {}; head.forEach(function (h, i) { ix[h.trim()] = i; });
-  if (ix.brcid == null || ix.source == null) { setStatus('not an export from this page', 'err'); return; }
+  var rows = parseCsv(text.replace(/^\ufeff/, '')), head = rows.shift() || [], ix = {}, got = {};
+  head.forEach(function (h, i) { ix[h.trim()] = i; });
+  if (ix.brcid == null || ix.change == null) { setStatus('not an export from this page', 'err'); return; }
   rows.forEach(function (r) {
     if (r.length < head.length) return;
     var g = function (c) { return ix[c] == null ? '' : r[ix[c]]; };
-    var pid = g('brcid'); if (!D.figs[pid]) return;
-    var st = rec(pid);
+    var pid = g('brcid'), st = got[pid] || (got[pid] = {done: false, eps: [], removed: [], at: g('saved_at')});
     if (!S.reviewer && g('reviewer')) S.reviewer = g('reviewer');
-    if (g('patient_reviewed') === 'yes') st.done = true;
-    if (g('source') === 'missing') {
-      st.missing.push({drug: g('drug'), s: g('start'), e: g('end'), note: g('note'), at: g('saved_at')}); n++;
-    } else if (g('verdict') || g('note')) {
-      var k = [g('source'), g('episode'), g('drug'), g('start')].join('|');
-      st.items[k] = {v: g('verdict'), cs: g('corrected_start'), ce: g('corrected_end'), note: g('note'), at: g('saved_at')}; n++;
-    }
+    st.done = st.done || g('patient_reviewed') === 'yes';
+    var on = g('original_episode'), orig = on !== '' ? {ok: ['human', on, g('drug'), g('original_start')].join('|'),
+      on: isNaN(+on) ? on : +on, os: g('original_start'), oe: g('original_end'), oek: g('original_end_recorded') === 'yes'} : {};
+    if (g('change') === 'removed') st.removed.push(Object.assign({g: g('drug')}, orig));
+    else if (g('change') !== 'none') st.eps.push(Object.assign({id: newId(), g: g('drug'), s: g('start'), e: g('end'),
+                                                               ek: g('end_recorded') === 'yes'}, orig));
   });
-  $('#who').value = S.reviewer; save(); renderEpisodes();
-  setStatus('imported ' + n + ' reviewed items', 'ok');
+  Object.keys(got).forEach(function (pid) { S.patients[pid] = got[pid]; });
+  $('#who').value = S.reviewer; save(); drawPlot(); renderEpisodes();
+  setStatus('imported ' + Object.keys(got).length + ' patients', 'ok');
 }
-$('#rv-export').onclick = exportCsv;
-$('#rv-import-btn').onclick = function () { $('#rv-import').click(); };
-$('#rv-import').addEventListener('change', function () {
-  var f = this.files[0]; if (f) f.text().then(importCsv); this.value = '';
-});
-$('#rv-help').onclick = function () { $('#help').showModal(); };
-$('#help-close').onclick = function () { $('#help').close(); };
-$('#who').value = S.reviewer || '';
-if (S.reviewer) setStatus('saved in this browser · export to send it back', 'ok');
 
-$('#ptSel').innerHTML = ids.map(function (b) { return '<option value="' + esc(b) + '">Patient ' + esc(b) + '</option>'; }).join('');
-
+// ------------------------------------------------------------------ navigation and mentions
 function showPatient(id) {
-  id = String(id); var f = D.figs[id]; if (!f) return;
+  id = String(id); if (!D.figs[id]) return;
   cur = id; limit = 400;
-  Plotly.newPlot('main-plot', f.data, f.layout, {responsive: true, displayModeBar: true});
-  var el = $('#main-plot');
-  if (el.removeAllListeners) el.removeAllListeners('plotly_click');
-  el.on('plotly_click', function (ev) {
-    var pt = ev.points && ev.points[0]; if (!pt || pt.customdata == null) return;
-    jumpTo(pt.customdata);
-  });
+  drawPlot();
   $('#ptSel').value = id;
   $('#pt-counter').textContent = 'Patient ' + (ids.indexOf(id) + 1) + ' of ' + ids.length;
   renderEpisodes();
@@ -615,11 +748,31 @@ function navigate(dir) {
   var i = ids.indexOf(cur);
   showPatient(ids[((i + dir) % ids.length + ids.length) % ids.length]);
 }
+
+$('#ptSel').innerHTML = ids.map(function (b) { return '<option value="' + esc(b) + '">Patient ' + esc(b) + '</option>'; }).join('');
 $('#ptSel').addEventListener('change', function () { showPatient(this.value); });
 $('#prev').onclick = function () { navigate(-1); };
 $('#next').onclick = function () { navigate(1); };
 $('#drugSel').addEventListener('change', function () { limit = 400; renderMentions(); });
 $('#mentions').addEventListener('click', function (e) { if (e.target.id === 'more') { limit += 400; renderMentions(); } });
+$('#m-move').onclick = function () { setMode('move'); };
+$('#m-add').onclick = function () { if (!needWho()) setMode('add'); };
+$('#pt-reset').onclick = function () {
+  if (!S.patients[cur] || !confirm('Undo all your changes for patient ' + cur + '?')) return;
+  delete S.patients[cur]; after('changes for this patient undone');
+};
+$('#who').addEventListener('change', function () {
+  S.reviewer = this.value.trim(); save(); drawPlot();
+  if (S.reviewer) setStatus('saved in this browser · Export CSV to send it back', 'ok');
+});
+$('#rv-export').onclick = exportCsv;
+$('#rv-import-btn').onclick = function () { $('#rv-import').click(); };
+$('#rv-import').addEventListener('change', function () { var f = this.files[0]; if (f) f.text().then(importCsv); this.value = ''; });
+$('#rv-help').onclick = function () { $('#help').showModal(); };
+$('#help-close').onclick = function () { $('#help').close(); };
+$('#who').value = S.reviewer || '';
+if (S.reviewer) setStatus('saved in this browser · Export CSV to send it back', 'ok');
+setMode('move');
 if (ids.length) showPatient(ids[0]);
 renderProgress();
 </script>

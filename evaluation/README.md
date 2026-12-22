@@ -192,31 +192,45 @@ Prev / Next.
 
 ## Clinician review
 
-The viewer page doubles as a simple review form. Clinicians can mark episodes from both
-the pipeline and the human annotation, which also helps improve the annotation itself.
+The viewer page doubles as a review tool for the human annotation, so clinicians can
+correct it directly on the timeline. The corrected annotation can then be used as `--gold`.
 
-1. **Build a page.** A random sample of patients gives an unbiased picture:
+1. **Build a review package** from a random sample of patients:
    ```bash
-   python evaluation/evaluate_episodes.py --plot-sample 100 --sample-seed 1
+   python evaluation/evaluate_episodes.py --plot-sample 100 --sample-seed 1 --review-package
    ```
-   This writes `evaluation/results/timelines_<system>.html`. Every reviewer should get the
-   same page, so that two people's reviews of the same patients can be compared.
-2. **Review.** Each reviewer opens the page in a browser and enters their initials. For
-   every episode they choose ✓ correct, dates off (and enter the right dates), ✗ wrong or
-   ? unsure, with an optional note. They add any episode neither list shows under
-   *Missing episodes*, and tick *I have reviewed this patient* when finished. *How to
-   review* on the page explains the choices.
-3. **Saving.** Work is saved in that browser automatically. *Export CSV* writes
-   `episode_review_<initials>_….csv` to send back, and *Import CSV* continues from such a
-   file, for example on another computer.
+   This writes `evaluation/results/review_package_<system>_<time>/` and a zip of it. The
+   folder contains:
+   - the page
+   - `HOW_TO_REVIEW.txt`, the instructions for reviewers
+   - `patients.csv`, a record of the patients in this sample
+   - an empty `returned/` folder for the reviewers' exports
+
+   Put the folder in the shared folder. Every reviewer should use the same page, so that
+   their reviews of the same patients can be compared.
+2. **Review on the timeline.** The red lines are the annotated start and end of each
+   episode, on the drug's row; a dashed end means the annotation has no stop date.
+   - Move a boundary: click the red line, then drag it.
+   - Add an episode: press *Add line* and drag along the row from start to end.
+   - Split an episode: in *Add line* mode, click inside it where the new episode starts.
+   - Remove an episode: *remove* in the list under the plot, or select a line and use the
+     plot toolbar's eraser. Erasing the line between two touching episodes joins them.
+   - Exact dates: type them in the list.
+   - *I have reviewed this patient* records the patient as checked, including "no change".
+3. **Saving.** Work is saved in the browser automatically. *Export CSV* writes
+   `episode_review_<initials>_<time>.csv`. Each export is a complete record of everything
+   reviewed in that browser, on any page: original and corrected dates, which page, and
+   when the page was built. Reviews made on different samples or pages therefore all
+   carry over. *Import CSV* continues from an export, for example on another computer.
 4. **Merge.** Put the returned files in `evaluation/reviews/` and run:
    ```bash
    python evaluation/collect_reviews.py
    ```
-   It prints, separately for the pipeline and the human annotation, the share of episodes
-   judged correct, dates off, wrong or unsure. It also prints agreement between reviewers
-   and the number of missing episodes added, and writes `reviews_merged.csv` and
-   `review_summary.csv`.
+   For each reviewer and patient, it uses the latest saved version. It prints how many
+   original episodes were kept, moved or removed, how many were added, how far boundaries
+   moved, and agreement between reviewers. It also writes `corrected_annotation.csv` in
+   the annotation's format (one reviewer per patient), which you can score against:
+   `--gold evaluation/reviews/corrected_annotation.csv`.
 
 **Sharing.** The page is one self-contained file (plotly.js included) that works with no
 server and no network, so reviewers don't need access to your notebook or its password.
