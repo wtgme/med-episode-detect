@@ -5,9 +5,9 @@ One self-contained HTML page (plotly.js is embedded, so it works offline) with
 a patient dropdown and Prev / Next navigation.  Per patient:
 
   timeline  one row per drug (first appearance order)
-              1. red vertical lines  human-annotated episode boundaries, on the
-                                     row of the episode's drug (an end line only
-                                     where STOP_DATE was recorded)
+              1. red bars            human-annotated episodes, above the drug's
+                                     row: left edge = start, right edge = end
+                                     (dashed = no STOP_DATE); editable for review
               2. coloured boxes      pipeline episodes (colour per drug); hover
                                      shows mentions, purity and max gap, with
                                      values worth a second look flagged
@@ -177,8 +177,9 @@ def make_patient_figure(pid, rec, gold, pred):
 
     traces.append(go.Scatter(x=[None], y=[None], mode='markers', name='Predicted Episode (box)',
                              marker=dict(size=13, color='rgba(120,120,120,0.4)', symbol='square')))
-    traces.append(go.Scatter(x=[None], y=[None], mode='lines', name='Human-Annotated Episode Boundary',
-                             line=dict(color='red', width=2)))
+    traces.append(go.Scatter(x=[None], y=[None], mode='markers', name='Human-Annotated Episode (red bar)',
+                             marker=dict(size=13, color='rgba(220,30,30,0.35)', symbol='square',
+                                         line=dict(color='red', width=2))))
     if gap_flagged:
         traces.append(go.Scatter(x=[None], y=[None], mode='lines', name=f'Mention Gap > {GAP_FLAG_DAYS} days',
                                  line=dict(color=FLAG_COLOR, width=3, dash='dot')))
@@ -305,6 +306,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     #plot-container { background: white; border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,0.1); padding: 10px; }
     .tool { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 13px; padding: 2px 6px 6px; }
     #hint { color: #2d62ae; font-size: 12px; }
+    /* The red bars are moved and resized by this page's own mouse handling (see
+       barAt), so Plotly's shapes never take the mouse. */
+    #main-plot .shapelayer path { pointer-events: none !important; }
     #episode-panel, #mention-panel { background: white; border-radius: 8px; box-shadow: 0 1px 4px rgba(0,0,0,0.1);
       padding: 14px 20px; margin-top: 14px; font-size: 13px; color: #333; }
     .eps-h { margin: 12px 0 4px; } .eps-h:first-child { margin-top: 0; }
@@ -342,7 +346,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <strong style="font-size:13px">Legend:</strong>
   <div class="li"><div class="sw" style="background:rgba(100,100,210,0.3);border:2px solid rgba(100,100,210,0.85);"></div>
     Predicted Episode (box colour = drug)</div>
-  <div class="li"><div class="vl" style="background:red;"></div>Human-Annotated Episode Boundary (dashed: end not recorded)</div>
+  <div class="li"><div class="sw" style="background:rgba(220,30,30,0.28);border:2px solid red;"></div>Human-Annotated Episode (dashed: no stop date)</div>
   <div class="li"><div style="width:10px;height:10px;border-radius:50%;background:#636efa;opacity:0.85;"></div>Mentions</div>
   <div class="li"><div style="width:20px;height:0;border-top:3px dotted #c0392b;"></div>Mention Gap &gt; __GAP__ days (inside an episode)</div>
 </div>
@@ -361,16 +365,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
 <dialog id="help">
   <h3 style="margin-top:0">How to review</h3>
-  <p>The <b style="color:red">red lines</b> are the human annotation: the start and end of each episode, on that
-     drug's row, joined by a thin red bar. A dashed end line means the annotation has no stop date.
-     The coloured boxes are the algorithm's episodes, shown for reference only. Click a dot to read its snippet.</p>
+  <p>Each <b style="color:red">red bar</b> is one episode in the human annotation, above its drug's row: the
+     <b>left edge is the start</b> and the <b>right edge is the end</b>. A dashed outline means the annotation has
+     no stop date. The blue/coloured boxes are the algorithm's episodes, for reference only. Click a dot to read its note.</p>
   <ul>
-    <li><b>Move a boundary</b>: click the red line to select it, then drag it.</li>
-    <li><b>Add an episode</b>: press <b>Add line</b>, then drag along the drug's row from the start to the end.</li>
-    <li><b>Split an episode</b> (a new episode starts): press <b>Add line</b>, then click on the row inside it at that date.</li>
-    <li><b>Remove an episode</b>: <b>remove</b> in the list below the plot, or click a red line and the eraser
-        in the plot's toolbar. Erasing the line between two touching episodes joins them.</li>
-    <li><b>Exact dates</b>: type them in the list below the plot.</li>
+    <li><b>Change the dates</b>: drag a red bar's left edge (start) or right edge (end); drag its middle to move it.</li>
+    <li><b>Add an episode</b>: press <b>Add episode</b>, then drag along the drug's row from the start to the end.</li>
+    <li><b>Split an episode</b> (it stopped and a new one started): press <b>Add episode</b>, then click inside the bar
+        where the new episode starts.</li>
+    <li><b>Remove an episode</b>: <b>remove</b> in the list under the plot.</li>
+    <li><b>Exact dates</b>: type them in the list under the plot.</li>
   </ul>
   <p>Leave correct episodes as they are. When a patient is finished, tick <b>I have reviewed this patient</b>
      (this also records "no change"). Your work is saved in this browser; use <b>Export CSV</b> regularly and
@@ -389,7 +393,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <div id="plot-container">
   <div class="tool">
     <button class="ghost small" id="m-move">Move / zoom</button>
-    <button class="ghost small" id="m-add">Add line</button>
+    <button class="ghost small" id="m-add">Add episode</button>
     <span id="hint"></span>
     <span style="flex:1"></span>
     <button class="ghost small" id="pt-reset">undo all changes for this patient</button>
@@ -469,24 +473,24 @@ function after(msg) { if (msg) setStatus(msg, 'ok'); save(); drawPlot(); renderE
 
 // ------------------------------------------------------------------ timeline
 function drawPlot() {
-  var f = D.figs[cur], tt = ticks(cur), shapes = [], editable = !!S.reviewer;
+  var f = D.figs[cur], tt = ticks(cur), shapes = [];
+  // One bar per annotated episode, above the drug's dots: left edge = start,
+  // right edge = end; dashed outline = no stop date recorded.
   epsOf(cur).forEach(function (ep) {
     var y = tt.indexOf(ep.g); if (y < 0) return;
-    shapes.push({type: 'rect', x0: ep.s, x1: ep.e, y0: y - 0.47, y1: y - 0.41, fillcolor: 'rgba(220,30,30,0.45)',
-                 line: {width: 0}, layer: 'below', name: 'band:' + ep.id});
-    shapes.push({type: 'line', x0: ep.s, x1: ep.s, y0: y - 0.45, y1: y + 0.45, line: {color: 'red', width: 3},
-                 editable: editable, name: 'ep:' + ep.id + ':s'});
-    shapes.push({type: 'line', x0: ep.e, x1: ep.e, y0: y - 0.45, y1: y + 0.45,
-                 line: {color: 'red', width: 3, dash: ep.ek ? 'solid' : 'dash'}, editable: editable, name: 'ep:' + ep.id + ':e'});
+    var x1 = ep.e > ep.s ? ep.e : new Date(Date.parse(ep.s) + 864e5).toISOString().slice(0, 10);
+    shapes.push({type: 'rect', x0: ep.s, x1: x1, y0: y + 0.08, y1: y + 0.42, layer: 'above',
+                 fillcolor: 'rgba(220,30,30,0.28)', line: {color: 'red', width: 2, dash: ep.ek ? 'solid' : 'dash'},
+                 name: 'ep:' + ep.id});
   });
   NAMES = shapes.map(function (s) { return s.name; });
   var layout = JSON.parse(JSON.stringify(f.layout));
   layout.shapes = shapes;
-  layout.dragmode = MODE === 'add' ? 'drawline' : 'zoom';
+  layout.dragmode = MODE === 'add' ? 'drawrect' : 'zoom';
   layout.uirevision = cur;
-  layout.newshape = {line: {color: 'red', width: 3}};
+  layout.newshape = {line: {color: 'red', width: 2}, fillcolor: 'rgba(220,30,30,0.28)', opacity: 1};
   busy = true;
-  Plotly.react('main-plot', f.data, layout, {responsive: true, displayModeBar: true, modeBarButtonsToAdd: ['eraseshape']})
+  Plotly.react('main-plot', f.data, layout, {responsive: true, displayModeBar: true})
     .then(function () { busy = false; });
   if (!wired) {
     wired = true;
@@ -508,7 +512,7 @@ function onRelayout(ev) {
     if (gone.length) return onErase(gone[0]);
     return;
   }
-  var moved = {};                                     // a red line was dragged
+  var moved = {};                                     // a red bar was moved or resized
   Object.keys(ev).forEach(function (k) {
     var m = k.match(/^shapes\[(\d+)\]\.(x0|x1)$/); if (!m) return;
     var nm = NAMES[+m[1]]; if (!nm || nm.indexOf('ep:') !== 0) return;
@@ -517,12 +521,13 @@ function onRelayout(ev) {
   var names = Object.keys(moved); if (!names.length) return;
   var st = edit(cur); if (!st) return drawPlot();
   names.forEach(function (nm) {
-    var p = nm.split(':'), ep = findEp(st, p[1]), mv = moved[nm]; if (!ep) return;
-    var d = mv.x0 && mv.x1 ? mv.x0 : (mv.x0 || mv.x1);
-    if (p[2] === 's') ep.s = d; else { ep.e = d; ep.ek = true; }
+    var ep = findEp(st, nm.split(':')[1]), mv = moved[nm]; if (!ep) return;
+    if (mv.x0) ep.s = mv.x0;                 // left edge (or the whole bar) moved
+    if (mv.x1) ep.e = mv.x1;
+    if (mv.x1 && !mv.x0) ep.ek = true;       // the end itself was set
     if (ep.e < ep.s) { var t = ep.s; ep.s = ep.e; ep.e = t; }
   });
-  after('boundary moved');
+  after('episode dates changed');
 }
 function onDraw(sh) {
   var L = $('#main-plot')._fullLayout;
@@ -535,7 +540,7 @@ function onDraw(sh) {
   st.eps.push({id: newId(), g: g, s: a, e: b, ek: true});
   after('episode added: ' + g + ' ' + a + ' → ' + b);
 }
-// In "Add line" mode a plain click on a row splits the episode under it: a new
+// In "Add episode" mode a plain click on a bar splits that episode: a new
 // episode starts at that date.  Plotly reports drags, not clicks, so the click
 // is read here and turned into a date and a drug row.
 var downAt = null;
@@ -554,6 +559,66 @@ function onAddClick(ev) {
   after('episode split at ' + d);
 }
 $('#main-plot').addEventListener('mousedown', function (ev) { downAt = [ev.clientX, ev.clientY]; }, true);
+
+// Move mode: the red bar under the mouse, and which part of it -- near the left
+// edge 's' (start), near the right edge 'e' (end), otherwise 'm' (the whole bar).
+var EDGE_PX = 7, bar = null;
+function plusDay(d) { return new Date(Date.parse(d) + 864e5).toISOString().slice(0, 10); }
+function barAt(ev) {
+  var el = $('#main-plot'), L = el._fullLayout, box = el.querySelector('.nsewdrag');
+  if (!box || !L) return null;
+  var r = box.getBoundingClientRect(), mx = ev.clientX - r.left, my = ev.clientY - r.top;
+  if (mx < -EDGE_PX || my < 0 || mx > r.width + EDGE_PX || my > r.height) return null;
+  var v = L.yaxis.p2d(my), tt = ticks(cur), hit = null;
+  epsOf(cur).forEach(function (ep) {
+    var row = tt.indexOf(ep.g); if (row < 0 || v < row + 0.04 || v > row + 0.46) return;
+    var x0 = L.xaxis.d2p(ep.s), x1 = L.xaxis.d2p(ep.e > ep.s ? ep.e : plusDay(ep.s));
+    if (mx < x0 - EDGE_PX || mx > x1 + EDGE_PX) return;
+    var ds = Math.abs(mx - x0), de = Math.abs(mx - x1);
+    var part = ds <= EDGE_PX || de <= EDGE_PX ? (ds <= de ? 's' : 'e') : 'm';
+    hit = {id: ep.id, part: part, s: ep.s, e: ep.e, x0: x0, x1: x1, cx: ev.clientX};
+  });
+  return hit;
+}
+function pxToDate(px) { return iso(new Date($('#main-plot')._fullLayout.xaxis.p2d(px)).toISOString()); }
+function barDates(b, ev) {
+  var dx = ev.clientX - b.cx, s = b.s, e = b.e;
+  if (b.part !== 'e') s = pxToDate(b.x0 + dx);
+  if (b.part !== 's') e = pxToDate(b.x1 + dx);
+  return s <= e ? [s, e] : [e, s];
+}
+$('#main-plot').addEventListener('mousedown', function (ev) {
+  if (MODE !== 'move' || ev.button !== 0) return;
+  var hit = barAt(ev); if (!hit) return;               // not on a bar: Plotly zooms / pans as usual
+  ev.stopPropagation(); ev.preventDefault();
+  if (needWho()) return;
+  bar = hit; bar.idx = NAMES.indexOf('ep:' + hit.id); busy = true;
+}, true);
+document.addEventListener('mousemove', function (ev) {
+  var box = $('#main-plot .nsewdrag');
+  if (bar) {                                           // live preview while dragging
+    var d = barDates(bar, ev), upd = {};
+    upd['shapes[' + bar.idx + '].x0'] = d[0]; upd['shapes[' + bar.idx + '].x1'] = d[1] > d[0] ? d[1] : plusDay(d[0]);
+    Plotly.relayout('main-plot', upd);
+    $('#hint').textContent = (bar.part === 's' ? 'start ' + d[0] : bar.part === 'e' ? 'end ' + d[1] : d[0] + ' → ' + d[1]);
+    return;
+  }
+  if (MODE !== 'move' || !box || !cur) return;
+  var hit = barAt(ev);
+  box.style.cursor = hit ? (hit.part === 'm' ? 'grab' : 'ew-resize') : '';
+});
+document.addEventListener('mouseup', function (ev) {
+  if (!bar) return;
+  var b = bar, d = barDates(b, ev); bar = null;
+  var st = edit(cur); if (!st) { busy = false; return drawPlot(); }
+  var ep = findEp(st, b.id); if (!ep) { busy = false; return drawPlot(); }
+  if (d[0] === ep.s && d[1] === ep.e) { busy = false; setMode('move'); return; }
+  ep.s = d[0]; ep.e = d[1];
+  if (b.part === 'e') ep.ek = true;                    // the end itself was set
+  busy = false;
+  after(b.part === 's' ? 'start moved to ' + ep.s : b.part === 'e' ? 'end moved to ' + ep.e : 'episode moved');
+  setMode('move');
+});
 $('#main-plot').addEventListener('click', function (ev) {   // Plotly keeps mouseup for itself during a drag
   if (MODE !== 'add' || !downAt) return;
   var moved = Math.abs(ev.clientX - downAt[0]) + Math.abs(ev.clientY - downAt[1]);
@@ -562,22 +627,16 @@ $('#main-plot').addEventListener('click', function (ev) {   // Plotly keeps mous
 }, true);
 function onErase(nm) {
   var st = edit(cur); if (!st) return drawPlot();
-  var p = nm.split(':'), ep = findEp(st, p[1]); if (!ep) return drawPlot();
-  var other = st.eps.filter(function (o) {
-    return o !== ep && o.g === ep.g && (p[2] === 'e' ? o.s === ep.e : o.e === ep.s);
-  })[0];
-  if (other) {                                        // the line between two touching episodes: join them
-    var left = p[2] === 'e' ? ep : other, right = p[2] === 'e' ? other : ep;
-    left.e = right.e; left.ek = right.ek; removeEp(st, right);
-    return after('episodes joined');
-  }
+  var ep = findEp(st, nm.split(':')[1]); if (!ep) return drawPlot();
   removeEp(st, ep);
   after('episode removed');
 }
 function setMode(m) {
   MODE = m;
   $('#m-move').classList.toggle('on', m === 'move'); $('#m-add').classList.toggle('on', m === 'add');
-  $('#hint').textContent = m === 'add' ? 'drag along a row from start to end to add an episode; click inside an episode to split it' : '';
+  $('#main-plot').classList.toggle('mode-move', m === 'move'); $('#main-plot').classList.toggle('mode-add', m === 'add');
+  $('#hint').textContent = m === 'add' ? 'drag along a drug\'s row from start to end to add an episode; click inside a red bar to split it' :
+                          'drag a red bar\'s left edge (start) or right edge (end), or its middle to move it';
   if (cur) drawPlot();
 }
 

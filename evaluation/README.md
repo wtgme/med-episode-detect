@@ -193,7 +193,7 @@ Prev / Next.
 ## Clinician review
 
 The viewer page doubles as a review tool for the human annotation, so clinicians can
-correct it directly on the timeline. The corrected annotation can then be used as `--gold`.
+correct it directly on the timeline by dragging the red bars. The corrected annotation can then be used as `--gold`.
 
 1. **Build a review package** from a random sample of patients:
    ```bash
@@ -208,13 +208,15 @@ correct it directly on the timeline. The corrected annotation can then be used a
 
    Put the folder in the shared folder. Every reviewer should use the same page, so that
    their reviews of the same patients can be compared.
-2. **Review on the timeline.** The red lines are the annotated start and end of each
-   episode, on the drug's row; a dashed end means the annotation has no stop date.
-   - Move a boundary: click the red line, then drag it.
-   - Add an episode: press *Add line* and drag along the row from start to end.
-   - Split an episode: in *Add line* mode, click inside it where the new episode starts.
-   - Remove an episode: *remove* in the list under the plot, or select a line and use the
-     plot toolbar's eraser. Erasing the line between two touching episodes joins them.
+2. **Review on the timeline.** Each annotated episode is a red bar above its drug's row:
+   the left edge is the start and the right edge is the end. A dashed outline means the
+   annotation has no stop date.
+   - Change dates: drag a bar's left edge (start) or right edge (end), or its middle to
+     move it.
+   - Add an episode: press *Add episode* and drag along the row from start to end.
+   - Split an episode (it stopped and a new one started): in *Add episode* mode, click
+     inside the bar where the new episode starts.
+   - Remove an episode: *remove* in the list under the plot.
    - Exact dates: type them in the list.
    - *I have reviewed this patient* records the patient as checked, including "no change".
 3. **Saving.** Work is saved in the browser automatically. *Export CSV* writes

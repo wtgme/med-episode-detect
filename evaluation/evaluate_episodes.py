@@ -718,12 +718,13 @@ Open {page} in a web browser (Chrome, Edge or Firefox). It works offline and
 needs no installation or password.
 
 1. Type your initials in the Reviewer box.
-2. For each patient, check the red lines on the timeline: they are the start and
-   end of each annotated medication episode. The coloured boxes are the
-   algorithm's episodes, for reference. Click a dot to read its note.
-   - Move a boundary: click the red line to select it, then drag it.
-   - Add an episode: press "Add line", then drag along the drug's row from start to end.
-   - Split an episode: press "Add line", then click inside it where the new episode starts.
+2. For each patient, check the red bars on the timeline: each is one annotated
+   medication episode, left edge = start, right edge = end (dashed = no stop
+   date). The coloured boxes are the algorithm's episodes, for reference.
+   Click a dot to read its note.
+   - Change dates: drag a red bar's left edge (start) or right edge (end); drag its middle to move it.
+   - Add an episode: press "Add episode", then drag along the drug's row from start to end.
+   - Split an episode: press "Add episode", then click inside the bar where the new episode starts.
    - Remove an episode: "remove" in the list under the plot.
    - Exact dates: type them in the list under the plot.
    "How to review" on the page explains each step.
