@@ -696,7 +696,8 @@ def build_viewers(jobs, records, gold, args, out):
         args.input, rec['row_id'].tolist(), args.snippet_col, args.snippet_chars)
     for j in jobs:
         payload = viewer.build_payload(j['ids'], rec, gold, j['pred'], snippets)
-        sub = (f"{len(j['ids'])} patients, lowest episode F1 first · pipeline penalty <b>{j['tag']}</b> · "
+        order = (f"random sample (seed {args.sample_seed})" if args.plot_sample else "lowest episode F1 first")
+        sub = (f"{len(j['ids'])} patients, {order} · pipeline <b>{j['tag']}</b> · "
                f"human annotation: {Path(args.gold).name}")
         viewer.write_viewer(out / f"timelines_{j['tag']}.html", payload, j['ids'],
                             {'sub': sub, 'snippets': bool(snippets), 'tag': j['tag']})
@@ -756,6 +757,10 @@ def parse_args():
     a.add_argument('--plot-n', type=int, default=50,
                    help='viewer: the N patients with the lowest episode F1 (0 = no viewer)')
     a.add_argument('--plot-ids', nargs='*', help='viewer: also these brcids')
+    a.add_argument('--plot-sample', type=int, default=0,
+                   help='viewer: a random sample of N scored patients instead of the lowest-F1 ones '
+                        '(an unbiased set for clinicians to review)')
+    a.add_argument('--sample-seed', type=int, default=0, help='viewer: seed for --plot-sample')
     a.add_argument('--plot-all', action='store_true',
                    help='viewer: every scored patient (large page; consider --no-snippets)')
     a.add_argument('--no-snippets', action='store_true', help='viewer: leave the snippet text out')
@@ -891,12 +896,19 @@ def main():
                 pd.crosstab(pp['first_drug_gold'].fillna('-'), pp['first_drug_pred'].fillna('(none)'),
                             rownames=['gold_first'], colnames=['pred_first']).to_csv(
                     out / f'first_drug_confusion_{tag}.csv')
-                if kind == 'pipeline' and (args.plot_n or args.plot_ids or args.plot_all):
-                    worst = pp.sort_values(['ep_f1_overlap', 'n_gold_dated'], ascending=[True, False])
-                    n = len(worst) if args.plot_all else args.plot_n
+                if kind == 'pipeline' and (args.plot_n or args.plot_ids or args.plot_all or args.plot_sample):
+                    if args.plot_sample:   # the same patients for every system with the same seed
+                        pool = sorted(pp['patient_id'])
+                        rng = np.random.default_rng(args.sample_seed)
+                        chosen = rng.choice(pool, size=min(args.plot_sample, len(pool)), replace=False)
+                        picked = sorted(chosen.tolist())
+                    else:
+                        worst = pp.sort_values(['ep_f1_overlap', 'n_gold_dated'], ascending=[True, False])
+                        n = len(worst) if args.plot_all else args.plot_n
+                        picked = worst['patient_id'].head(n).tolist()
                     extra = [i for i in norm_id(pd.Series(args.plot_ids or [], dtype=str)).tolist()
                              if i in set(common)]
-                    ids = list(dict.fromkeys(worst['patient_id'].head(n).tolist() + extra))
+                    ids = list(dict.fromkeys(picked + extra))
                     viewer_jobs.append(dict(tag=tag, ids=ids, pred=pred))
 
     build_viewers(viewer_jobs, records, gold, args, out)

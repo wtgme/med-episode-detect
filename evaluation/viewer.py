@@ -199,44 +199,26 @@ def make_patient_figure(pid, rec, gold, pred):
         shapes=shapes, height=max(400, 80 + len(med_order) * 55), template='plotly_white',
         legend=dict(orientation='h', yanchor='bottom', y=1.02, xanchor='right', x=1, font=dict(size=11)),
         margin=dict(l=190, r=20, t=80, b=60), hovermode='closest')
-    return json.loads(fig.to_json()), _episode_html(pred, gold), colour
+    return json.loads(fig.to_json()), _episode_items(pred, gold), colour
 
 
-def _episode_html(pred, gold):
-    """Pipeline and human-annotated episodes, listed."""
-    esc = html_mod.escape
-    parts = []
-    if pred.empty:
-        parts.append("<span style='color:#888'>No predicted episodes.</span>")
-    else:
-        rows = []
-        for p in pred.sort_values('order').to_dict('records'):
-            s = _iso(p['start']) or '?'
-            e = _iso(p['end']) or 'ongoing'
-            metrics = _metrics_text(p, html=True)
-            rows.append(f"<li><b>{esc(_fmt_med(p['drug']))}</b> ep.{int(p['order']) + 1}: {s} &rarr; {e}"
-                        + (f"<br><span style='color:#666;font-size:12px'>{metrics}</span>" if metrics else '')
-                        + "</li>")
-        parts.append("<b>Predicted episodes:</b> <span style='color:#888;font-size:12px'>"
-                     "mentions = records of this drug in the window · purity = share of the window's records "
-                     "that are this drug · max gap = longest stretch with no mention</span>"
-                     "<ul>" + ''.join(rows) + "</ul>")
-    parts.append('<br>')
-    if gold.empty:
-        parts.append("<span style='color:#888'>No human-annotated episodes.</span>")
-    else:
-        rows = []
-        for g in gold.sort_values(['order', 'start'], na_position='last').to_dict('records'):
-            s = _iso(g['start']) or '?'
-            e = _iso(g['stop']) or 'NULL'
-            name = _fmt_med(g['drug']) if pd.notna(g['drug']) else '?'
-            raw = g.get('drug_raw')
-            raw_txt = (f" <span style='color:#888'>({esc(str(raw))})</span>"
-                       if isinstance(raw, str) and raw.strip().lower() != str(g['drug']).lower() else '')
-            order = '' if pd.isna(g['order']) else f" ep.{g['order']:g}"
-            rows.append(f"<li><b>{esc(name)}</b>{order}: {s} &rarr; {e}{raw_txt}</li>")
-        parts.append("<b>Human-annotated episodes:</b><ul>" + ''.join(rows) + "</ul>")
-    return '\n'.join(parts)
+def _episode_items(pred, gold):
+    """Pipeline and human-annotated episodes as data, for the episode panel and the review."""
+    items = []
+    for p in pred.sort_values('order').to_dict('records'):
+        n = int(p['order']) + 1
+        items.append({'src': 'pipeline', 'n': n, 'g': _fmt_med(p['drug']), 's': _iso(p['start']),
+                      'e': _iso(p['end']), 'm': _metrics_text(p, html=True)})
+    for g in gold.sort_values(['order', 'start'], na_position='last').to_dict('records'):
+        raw = g.get('drug_raw')
+        items.append({'src': 'human', 'n': None if pd.isna(g['order']) else float(g['order']),
+                      'g': _fmt_med(g['drug']) if pd.notna(g['drug']) else '?',
+                      's': _iso(g['start']), 'e': _iso(g['stop']),
+                      'raw': raw if isinstance(raw, str) and raw.strip().lower() != str(g['drug']).lower() else ''})
+    for it in items:   # stable id of an episode on this page, used by the review
+        num = '' if it['n'] is None else f"{it['n']:g}"
+        it['k'] = '|'.join([it['src'], num, it['g'], it['s'] or ''])
+    return items
 
 
 # ---------------------------------------------------------------------------
@@ -259,9 +241,9 @@ def build_payload(ids, records, gold, pred, snippets):
     for k, pid in enumerate(ids):
         print(f"  viewer: patient {k + 1}/{len(ids)} ...", end='\r')
         r = rec_by.get(pid, empty_r)
-        fig, ep_html, colour = make_patient_figure(pid, r, gold_by.get(pid, empty_g), pred_by.get(pid, empty_p))
+        fig, items, colour = make_patient_figure(pid, r, gold_by.get(pid, empty_g), pred_by.get(pid, empty_p))
         figs[pid] = fig
-        episodes[pid] = ep_html
+        episodes[pid] = items
         mentions[pid] = [{'i': int(x.row_id), 'd': _iso(x.date), 'g': _fmt_med(x.drug),
                           'raw': x.drug_name if isinstance(x.drug_name, str) else '',
                           'c': colour.get(x.drug, '#888'), 'tx': snippets.get(int(x.row_id))}
@@ -321,6 +303,22 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     .mn .tx { margin-top: 4px; font: 12.5px/1.55 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; word-wrap: break-word; color: #2c2c2a; }
     mark { background: #fdf1ba; padding: 0 1px; }
     .muted { color: #888; }
+    button.ghost { background: #eef2f8; color: #2d62ae; }
+    button.ghost:hover { background: #dde6f3; }
+    input[type=text], input[type=date] { padding: 5px 8px; border: 1px solid #ccc; border-radius: 6px; font-size: 13px; }
+    #rv-status { font-size: 12px; padding: 3px 9px; border-radius: 10px; background: #eee; color: #555; }
+    #rv-status.ok { background: #e3f4ea; color: #176d3b; } #rv-status.err { background: #fde8e6; color: #9b2c22; }
+    .eps-h { margin: 10px 0 4px; } .eps-h:first-child { margin-top: 0; }
+    .ep { border-left: 4px solid #dfe5ec; padding: 6px 10px; margin: 6px 0; background: #fafbfc; border-radius: 4px; }
+    .ep.v-correct { border-left-color: #1e8a4c; } .ep.v-dates { border-left-color: #b9770e; }
+    .ep.v-wrong { border-left-color: #c0392b; } .ep.v-unsure { border-left-color: #7f8c8d; }
+    .rv { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-top: 5px; }
+    .rv button { padding: 3px 9px; font-size: 12px; background: #eef2f8; color: #34495e; }
+    .rv button.on { color: #fff; }
+    .rv input[type=text] { flex: 1; min-width: 180px; font-size: 12px; padding: 3px 7px; }
+    .rv input[type=date] { font-size: 12px; padding: 2px 5px; }
+    .done-row { margin-top: 12px; padding-top: 10px; border-top: 1px solid #eee; display: flex; gap: 12px; align-items: center; }
+    dialog { max-width: 640px; border: none; border-radius: 10px; box-shadow: 0 8px 40px rgba(0,0,0,.3); padding: 18px 24px; font-size: 14px; line-height: 1.5; }
   </style>
 </head>
 <body>
@@ -331,6 +329,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <br><span style="font-size:12px;color:#777">
     Hover a predicted episode box for its confidence metrics — mentions, purity and largest gap.
     Flagged values are shown in red. Click a mention to open its snippet below.
+    To review episodes, enter your initials above and see "How to review".
   </span>
 </p>
 
@@ -342,6 +341,34 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <div class="li"><div style="width:10px;height:10px;border-radius:50%;background:#636efa;opacity:0.85;"></div>Mentions</div>
   <div class="li"><div style="width:20px;height:0;border-top:3px dotted #c0392b;"></div>Mention Gap &gt; __GAP__ days (inside an episode)</div>
 </div>
+
+<div class="controls">
+  <label for="who">Reviewer:</label>
+  <input type="text" id="who" placeholder="your initials" size="10">
+  <span id="rv-status">enter your initials to start</span>
+  <span id="rv-progress" style="color:#666;font-size:13px;"></span>
+  <span style="flex:1"></span>
+  <button class="ghost" id="rv-help">How to review</button>
+  <button class="ghost" id="rv-import-btn">Import CSV</button>
+  <input type="file" id="rv-import" accept=".csv" hidden>
+  <button id="rv-export">Export CSV</button>
+</div>
+
+<dialog id="help">
+  <h3 style="margin-top:0">How to review</h3>
+  <p>For each episode, in both lists, check the timeline and the mentions below, then choose:</p>
+  <ul>
+    <li><b>✓ correct</b>: the patient was on this drug for about this period.</li>
+    <li><b>dates off</b>: right drug, wrong period. Enter the start and end dates the notes support.</li>
+    <li><b>✗ wrong</b>: the patient was not on this drug then, or this is not a separate episode.</li>
+    <li><b>? unsure</b>: the notes do not settle it. Add a note if you can.</li>
+  </ul>
+  <p>If the patient had an episode that neither list shows, add it under <b>Missing episodes</b>.
+     When you have finished a patient, tick <b>I have reviewed this patient</b>.</p>
+  <p>Your work is saved in this browser only. Use <b>Export CSV</b> regularly and send the file back;
+     <b>Import CSV</b> continues from an exported file, for example on another computer.</p>
+  <p><button id="help-close">Close</button></p>
+</dialog>
 
 <div class="controls">
   <label for="ptSel">Patient:</label>
@@ -376,6 +403,173 @@ function hl(t, names) {
   return alt ? esc(t).replace(new RegExp('(' + alt + ')', 'gi'), '<mark>$1</mark>') : esc(t);
 }
 
+// ------------------------------------------------------------------ review
+var KEY = 'epreview:v1:' + (D.meta.tag || 'page');
+var VERDICTS = [['correct', '✓ correct', '#1e8a4c'], ['dates', 'dates off', '#b9770e'],
+                ['wrong', '✗ wrong', '#c0392b'], ['unsure', '? unsure', '#7f8c8d']];
+var S = (function () { try { var t = localStorage.getItem(KEY); if (t) return JSON.parse(t); } catch (e) {} return {reviewer: '', patients: {}}; })();
+function nowIso() { return new Date().toISOString(); }
+function setStatus(msg, cls) { var el = $('#rv-status'); el.textContent = msg; el.className = cls || ''; }
+function rec(pid) { return S.patients[pid] || (S.patients[pid] = {done: false, items: {}, missing: []}); }
+function save() {
+  S.updated = nowIso();
+  var ok = false;
+  try { localStorage.setItem(KEY, JSON.stringify(S)); ok = true; } catch (e) {}
+  setStatus(ok ? 'saved in this browser · export to send it back' : 'NOT saved in this browser — use Export CSV now', ok ? 'ok' : 'err');
+  renderProgress();
+}
+function needWho() { if (S.reviewer) return false; $('#who').focus(); setStatus('enter your initials first', 'err'); return true; }
+function renderProgress() {
+  var done = ids.filter(function (b) { return S.patients[b] && S.patients[b].done; }).length;
+  $('#rv-progress').textContent = done + ' of ' + ids.length + ' patients reviewed';
+  var sel = $('#ptSel');
+  for (var i = 0; i < sel.options.length; i++) {
+    var b = sel.options[i].value;
+    sel.options[i].textContent = 'Patient ' + b + (S.patients[b] && S.patients[b].done ? '  ✓' : '');
+  }
+}
+function drugsOf(pid) {
+  var out = [];
+  (D.episodes[pid] || []).concat(D.mentions[pid] || []).forEach(function (x) { if (x.g && out.indexOf(x.g) < 0) out.push(x.g); });
+  return out.sort();
+}
+function epHTML(it, r) {
+  var v = r.v || '', d = it.s || '?', e = it.e || (it.src === 'pipeline' ? 'ongoing' : 'NULL');
+  var h = '<div class="ep' + (v ? ' v-' + v : '') + '"><b>' + esc(it.g) + '</b>' + (it.n != null ? ' ep.' + esc(it.n) : '') +
+          ': ' + esc(d) + ' &rarr; ' + esc(e) + (it.raw ? ' <span class="muted">(' + esc(it.raw) + ')</span>' : '') +
+          (it.m ? '<br><span style="color:#666;font-size:12px">' + it.m + '</span>' : '') + '<div class="rv">';
+  VERDICTS.forEach(function (x) {
+    h += '<button data-k="' + esc(it.k) + '" data-v="' + x[0] + '" class="' + (v === x[0] ? 'on' : '') + '"' +
+         (v === x[0] ? ' style="background:' + x[2] + '"' : '') + '>' + x[1] + '</button>';
+  });
+  if (v === 'dates') {
+    h += '<span class="muted">should be</span><input type="date" data-k="' + esc(it.k) + '" data-f="cs" value="' + esc(r.cs || it.s || '') + '">' +
+         '&rarr;<input type="date" data-k="' + esc(it.k) + '" data-f="ce" value="' + esc(r.ce || it.e || '') + '">';
+  }
+  h += '<input type="text" data-k="' + esc(it.k) + '" data-f="note" placeholder="note (optional)" value="' + esc(r.note || '') + '">';
+  return h + '</div></div>';
+}
+function renderEpisodes() {
+  var eps = D.episodes[cur] || [], st = S.patients[cur] || {items: {}, missing: []}, h = '';
+  [['pipeline', 'Predicted episodes', ' <span style="color:#888;font-size:12px">mentions = records of this drug in the window · ' +
+     'purity = share of the window\'s records that are this drug · max gap = longest stretch with no mention</span>'],
+   ['human', 'Human-annotated episodes', '']].forEach(function (sec) {
+    var list = eps.filter(function (it) { return it.src === sec[0]; });
+    h += '<div class="eps-h"><b>' + sec[1] + ':</b>' + sec[2] + '</div>';
+    h += list.length ? list.map(function (it) { return epHTML(it, st.items[it.k] || {}); }).join('')
+                     : '<span class="muted">No ' + sec[1].toLowerCase() + '.</span>';
+  });
+  h += '<div class="eps-h"><b>Missing episodes</b> <span class="muted" style="font-size:12px">episodes neither list shows</span></div>';
+  (st.missing || []).forEach(function (m, i) {
+    h += '<div class="ep v-dates"><b>' + esc(m.drug) + '</b>: ' + esc(m.s || '?') + ' &rarr; ' + esc(m.e || '?') +
+         (m.note ? ' <span class="muted">— ' + esc(m.note) + '</span>' : '') +
+         ' <button class="ghost" data-del="' + i + '" style="padding:2px 8px;font-size:12px">remove</button></div>';
+  });
+  h += '<div class="rv"><select id="ms-drug" style="min-width:160px">' +
+       drugsOf(cur).map(function (g) { return '<option>' + esc(g) + '</option>'; }).join('') + '</select>' +
+       '<input type="date" id="ms-s"> &rarr; <input type="date" id="ms-e">' +
+       '<input type="text" id="ms-note" placeholder="note (optional)"><button class="ghost" id="ms-add">add</button></div>';
+  h += '<div class="done-row"><label><input type="checkbox" id="pt-done"' + (st.done ? ' checked' : '') +
+       '> <b>I have reviewed this patient</b></label><button id="next2">Next patient &#8594;</button></div>';
+  $('#episode-panel').innerHTML = h;
+}
+$('#episode-panel').addEventListener('click', function (e) {
+  var t = e.target;
+  if (t.id === 'next2') { navigate(1); window.scrollTo(0, 0); return; }
+  if (t.dataset.v || t.dataset.del != null || t.id === 'ms-add') { if (needWho()) return; }
+  var st = rec(cur);
+  if (t.dataset.v) {
+    var r = st.items[t.dataset.k] || (st.items[t.dataset.k] = {});
+    r.v = r.v === t.dataset.v ? '' : t.dataset.v; r.at = nowIso();
+    save(); renderEpisodes();
+  } else if (t.dataset.del != null) {
+    st.missing.splice(+t.dataset.del, 1); save(); renderEpisodes();
+  } else if (t.id === 'ms-add') {
+    var m = {drug: $('#ms-drug').value, s: $('#ms-s').value, e: $('#ms-e').value, note: $('#ms-note').value, at: nowIso()};
+    if (!m.s && !m.e) { setStatus('give at least a start or an end date', 'err'); return; }
+    st.missing.push(m); save(); renderEpisodes();
+  }
+});
+$('#episode-panel').addEventListener('change', function (e) {
+  var t = e.target;
+  if (t.id === 'pt-done') { if (needWho()) { t.checked = false; return; } rec(cur).done = t.checked; save(); return; }
+  if (!t.dataset.f) return;
+  if (needWho()) return;
+  var r = rec(cur).items[t.dataset.k] || (rec(cur).items[t.dataset.k] = {});
+  r[t.dataset.f] = t.value; r.at = nowIso(); save();
+});
+$('#who').addEventListener('change', function () { S.reviewer = this.value.trim(); save(); });
+
+var COLS = ['reviewer', 'brcid', 'source', 'drug', 'episode', 'start', 'end', 'verdict',
+            'corrected_start', 'corrected_end', 'note', 'patient_reviewed', 'saved_at'];
+function csvCell(v) { v = v == null ? '' : String(v); return /[",\n\r]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; }
+function exportCsv() {
+  if (needWho()) return;
+  var rows = [COLS.join(',')];
+  ids.forEach(function (pid) {
+    var st = S.patients[pid]; if (!st) return;
+    var done = st.done ? 'yes' : 'no';
+    (D.episodes[pid] || []).forEach(function (it) {
+      var r = st.items[it.k] || {};
+      rows.push([S.reviewer, pid, it.src, it.g, it.n, it.s, it.e, r.v, r.v === 'dates' ? (r.cs || it.s) : '', r.v === 'dates' ? (r.ce || it.e) : '',
+                 r.note, done, r.at].map(csvCell).join(','));
+    });
+    (st.missing || []).forEach(function (m) {
+      rows.push([S.reviewer, pid, 'missing', m.drug, '', m.s, m.e, 'missing', '', '', m.note, done, m.at].map(csvCell).join(','));
+    });
+  });
+  var a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([rows.join('\n') + '\n'], {type: 'text/csv'}));
+  a.download = 'episode_review_' + S.reviewer.replace(/[^A-Za-z0-9_-]/g, '_') + '_' + (D.meta.tag || 'page') + '_' +
+               new Date().toISOString().slice(0, 10) + '.csv';
+  document.body.appendChild(a); a.click();
+  setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+  setStatus('exported ' + (rows.length - 1) + ' rows', 'ok');
+}
+function parseCsv(text) {
+  var rows = [], row = [], f = '', q = false;
+  for (var i = 0; i < text.length; i++) {
+    var c = text[i];
+    if (q) { if (c === '"') { if (text[i + 1] === '"') { f += '"'; i++; } else q = false; } else f += c; }
+    else if (c === '"') q = true;
+    else if (c === ',') { row.push(f); f = ''; }
+    else if (c === '\n' || c === '\r') { if (c === '\r' && text[i + 1] === '\n') i++; row.push(f); rows.push(row); row = []; f = ''; }
+    else f += c;
+  }
+  if (f !== '' || row.length) { row.push(f); rows.push(row); }
+  return rows;
+}
+function importCsv(text) {
+  var rows = parseCsv(text.replace(/^\ufeff/, '')), head = rows.shift() || [], n = 0;
+  var ix = {}; head.forEach(function (h, i) { ix[h.trim()] = i; });
+  if (ix.brcid == null || ix.source == null) { setStatus('not an export from this page', 'err'); return; }
+  rows.forEach(function (r) {
+    if (r.length < head.length) return;
+    var g = function (c) { return ix[c] == null ? '' : r[ix[c]]; };
+    var pid = g('brcid'); if (!D.figs[pid]) return;
+    var st = rec(pid);
+    if (!S.reviewer && g('reviewer')) S.reviewer = g('reviewer');
+    if (g('patient_reviewed') === 'yes') st.done = true;
+    if (g('source') === 'missing') {
+      st.missing.push({drug: g('drug'), s: g('start'), e: g('end'), note: g('note'), at: g('saved_at')}); n++;
+    } else if (g('verdict') || g('note')) {
+      var k = [g('source'), g('episode'), g('drug'), g('start')].join('|');
+      st.items[k] = {v: g('verdict'), cs: g('corrected_start'), ce: g('corrected_end'), note: g('note'), at: g('saved_at')}; n++;
+    }
+  });
+  $('#who').value = S.reviewer; save(); renderEpisodes();
+  setStatus('imported ' + n + ' reviewed items', 'ok');
+}
+$('#rv-export').onclick = exportCsv;
+$('#rv-import-btn').onclick = function () { $('#rv-import').click(); };
+$('#rv-import').addEventListener('change', function () {
+  var f = this.files[0]; if (f) f.text().then(importCsv); this.value = '';
+});
+$('#rv-help').onclick = function () { $('#help').showModal(); };
+$('#help-close').onclick = function () { $('#help').close(); };
+$('#who').value = S.reviewer || '';
+if (S.reviewer) setStatus('saved in this browser · export to send it back', 'ok');
+
 $('#ptSel').innerHTML = ids.map(function (b) { return '<option value="' + esc(b) + '">Patient ' + esc(b) + '</option>'; }).join('');
 
 function showPatient(id) {
@@ -390,7 +584,7 @@ function showPatient(id) {
   });
   $('#ptSel').value = id;
   $('#pt-counter').textContent = 'Patient ' + (ids.indexOf(id) + 1) + ' of ' + ids.length;
-  $('#episode-panel').innerHTML = D.episodes[id] || '<span style="color:#888">No episode data.</span>';
+  renderEpisodes();
   var drugs = [];
   (D.mentions[id] || []).forEach(function (m) { if (drugs.indexOf(m.g) < 0) drugs.push(m.g); });
   $('#drugSel').innerHTML = '<option value="">all drugs</option>' +
@@ -427,6 +621,7 @@ $('#next').onclick = function () { navigate(1); };
 $('#drugSel').addEventListener('change', function () { limit = 400; renderMentions(); });
 $('#mentions').addEventListener('click', function (e) { if (e.target.id === 'more') { limit += 400; renderMentions(); } });
 if (ids.length) showPatient(ids[0]);
+renderProgress();
 </script>
 </body>
 </html>

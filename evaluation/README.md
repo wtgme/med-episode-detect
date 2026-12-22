@@ -1,6 +1,6 @@
 # Evaluation against human-annotated episodes
 
-Only the code is tracked here: `evaluate_episodes.py`, `viewer.py`, this README and `.gitignore`.
+Only the code is tracked here: `evaluate_episodes.py`, `viewer.py`, `collect_reviews.py`, this README and `.gitignore`.
 `evaluation/.gitignore` ignores everything else in the folder, so the annotation file you
 put here and everything written to `results/` stay out of git.
 Check with `git status` before committing: no data or results files should be listed.
@@ -47,6 +47,7 @@ Useful options:
 | `--null-stop` | `next_start` | How a NULL `STOP_DATE` is filled for overlap metrics (see below) |
 | `--drug-map map.csv` | — | Overrides name mapping (`raw_name,normalised`), e.g. for anything flagged `UNMAPPED` |
 | `--tolerances` | `30 90` | Start-date tolerances, in days |
+| `--plot-sample N`, `--sample-seed` | off | Patients in the viewer: a random sample of N scored patients (for clinician review) |
 | `--plot-n`, `--plot-ids`, `--plot-all` | 50 | Patients in the viewer: the N with the lowest episode F1, plus any brcids you name, or every scored patient |
 | `--no-snippets`, `--snippet-col`, `--snippet-chars` | `snippet`, 1500 | Snippet text in the viewer |
 | `--date-from / --date-to` | from CONFIG | Passed to the pipeline's date window |
@@ -188,3 +189,37 @@ Prev / Next.
 - **Episodes.** The pipeline and human-annotated episodes, listed.
 - **Mentions.** Every mention in date order with its snippet, with the drug name
   highlighted. Filter by drug.
+
+## Clinician review
+
+The viewer page doubles as a simple review form. Clinicians can mark episodes from both
+the pipeline and the human annotation, which also helps improve the annotation itself.
+
+1. **Build a page.** A random sample of patients gives an unbiased picture:
+   ```bash
+   python evaluation/evaluate_episodes.py --plot-sample 100 --sample-seed 1
+   ```
+   This writes `evaluation/results/timelines_<system>.html`. Every reviewer should get the
+   same page, so that two people's reviews of the same patients can be compared.
+2. **Review.** Each reviewer opens the page in a browser and enters their initials. For
+   every episode they choose ✓ correct, dates off (and enter the right dates), ✗ wrong or
+   ? unsure, with an optional note. They add any episode neither list shows under
+   *Missing episodes*, and tick *I have reviewed this patient* when finished. *How to
+   review* on the page explains the choices.
+3. **Saving.** Work is saved in that browser automatically. *Export CSV* writes
+   `episode_review_<initials>_….csv` to send back, and *Import CSV* continues from such a
+   file, for example on another computer.
+4. **Merge.** Put the returned files in `evaluation/reviews/` and run:
+   ```bash
+   python evaluation/collect_reviews.py
+   ```
+   It prints, separately for the pipeline and the human annotation, the share of episodes
+   judged correct, dates off, wrong or unsure. It also prints agreement between reviewers
+   and the number of missing episodes added, and writes `reviews_merged.csv` and
+   `review_summary.csv`.
+
+**Sharing.** The page is one self-contained file (plotly.js included) that works with no
+server and no network, so reviewers don't need access to your notebook or its password.
+It contains patient identifiers and clinical text, so share it only inside the secure
+environment, through a folder that the reviewers are approved to use, and return the
+exported CSVs the same way. Don't put it on a public website or send it by ordinary email.
