@@ -46,7 +46,8 @@ Useful options:
 | `--followup-start-col COL --followup-months N` | — | Alternatively: follow-up ends N months after the date in COL (e.g. `accepted_date`, 24) |
 | `--null-stop` | `next_start` | How a NULL `STOP_DATE` is filled for overlap metrics (see below) |
 | `--drug-map map.csv` | — | Overrides name mapping (`raw_name,normalised`), e.g. for anything flagged `UNMAPPED` |
-| `--tolerances` | `30 90` | Start-date tolerances, in days |
+| `--tolerances` | `30 90` | Date tolerances (start and end), in days |
+| `--gold-lastdoc-col` | `DRUG_LASTDOCUMENTDATE` | Annotation column with each drug's last document date; pipeline ends are also compared with it. Skipped if the file has no such column |
 | `--plot-sample N`, `--sample-seed` | off | Patients in the viewer: a random sample of N scored patients (for clinician review) |
 | `--plot-n`, `--plot-ids`, `--plot-all` | 50 | Patients in the viewer: the N with the lowest episode F1, plus any brcids you name, or every scored patient |
 | `--no-snippets`, `--snippet-col`, `--snippet-chars` | `snippet`, 1500 | Snippet text in the viewer |
@@ -153,10 +154,35 @@ that isn't dates, such as a 0/1 flag. With a cap:
 | First episode | first drug accuracy; start difference | The first-line antipsychotic and when it started |
 | Sequence | exact match; normalised edit distance | Ordered drug sequence after merging consecutive repeats |
 | Episodes | P / R / F1 | One-to-one matching (Hungarian algorithm) of gold and predicted episodes **of the same drug** under each criterion: any overlap, IoU ≥ 0.5, start within ±30 / ±90 days. Pooled over all patients |
-| Dates | start and end differences | Predicted minus gold, in days, for overlap-matched pairs (median, IQR) |
+| Dates | start differences | Predicted minus gold, in days, for overlap-matched pairs (median, IQR) |
+| End of episode | see below | How well the pipeline finds when a drug was stopped |
 | Days | day-level F1; drug-set agreement | Each patient-day × drug is scored as true positive, false positive or false negative. Agreement is the share of days where both sources name exactly the same drugs |
 
 The 95% confidence intervals come from a patient-level bootstrap (`--bootstrap 1000`).
+
+### End of episode
+
+Start dates are usually easy: the first mention of a drug is close to when it was started.
+The end is harder, because notes stop mentioning a drug some time after it was stopped, or the
+stop is written down late. This section uses only annotated episodes with a recorded `STOP_DATE`
+(filled-in NULL stops are left out). All differences are pipeline minus annotation, in days, so a
+positive number means the pipeline ends the episode later.
+
+| Report line | Meaning |
+|---|---|
+| Matched episodes with a recorded stop | Overlap-matched pairs (as for episode F1) whose annotation has a stop date |
+| \|end diff\| median, IQR; signed median | Size and direction of the end error |
+| pipeline ends later / earlier | Share of pairs where the pipeline's end is after / before the annotated stop |
+| end within 30 / 90 / 180 days | Share of pairs with \|end diff\| up to that many days |
+| Annotation ended at a switch / at a stop | The same errors split by how the annotated episode ended. *Switch*: another drug's episode starts within 30 days of the stop. *Stop*: no such switch (a real stop, a gap or the end of follow-up) |
+| Compared with DRUG_LASTDOCUMENTDATE | The same errors measured against the annotation's last document date for the drug. If these are much smaller, the end error comes mostly from definition (the pipeline ends at the last mention, the annotator at the clinical stop) rather than from detection |
+| Annotated stops found, end within ±30 / ±90 days | Recall of stops: annotated episodes with a recorded stop matched one-to-one by a pipeline episode of the same drug ending within the tolerance. Bootstrap 95% CI for the larger tolerance |
+| Annotated episodes found, start and end within ±T | As above, but the start must be within ±T days too |
+| First antipsychotic duration | For patients whose first drug is right and whose first annotated episode has a stop: difference in how long the first drug was taken (median, signed median, within 30 / 90 days, Spearman correlation) |
+
+`episode_pairs_<pen>_<scope>.csv` has `gold_end_kind` (`switch` / `stop` / `not_recorded`),
+`end_diff_days` and `end_diff_lastdoc_days` for each pair, and `per_patient_*.csv` has
+`first_dur_gold`, `first_dur_pred` and `first_end_diff_days`, for looking at individual errors.
 
 ## Outputs (`results/`)
 
