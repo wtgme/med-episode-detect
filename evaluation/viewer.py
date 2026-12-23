@@ -319,6 +319,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     .ep.changed { border-left-color: #b9770e; } .ep.added { border-left-color: #1e8a4c; }
     .ep.removed { border-left-color: #999; color: #888; }
     .ep.pipe { border-left-color: #b8bff5; display: block; line-height: 1.6; }
+    .unk { font-size: 12px; color: #555; white-space: nowrap; }
+    .ep input[type=date]:disabled { color: #999; font-style: italic; }
     .chip { font-size: 11px; padding: 1px 7px; border-radius: 9px; background: #eee; color: #555; }
     .chip.changed { background: #fff1d6; color: #8a5a00; } .chip.added { background: #e3f4ea; color: #176d3b; }
     .done-row { margin-top: 12px; padding-top: 10px; border-top: 1px solid #eee; display: flex; gap: 12px; align-items: center; }
@@ -379,6 +381,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         where the new episode starts.</li>
     <li><b>Remove an episode</b>: <b>remove</b> in the list under the plot.</li>
     <li><b>Exact dates</b>: type them in the list under the plot.</li>
+    <li><b>End not known</b> (the notes do not say when it stopped): tick <b>end unknown</b> next to the episode in the
+        list. Its bar turns dashed; the bar's length then only shows it, it is not saved as a stop date.</li>
   </ul>
   <p>Leave correct episodes as they are. When a patient is finished, tick <b>I have reviewed this patient</b>
      (this also records "no change"). Your work is saved in this browser; use <b>Export CSV</b> regularly and
@@ -667,10 +671,12 @@ function renderEpisodes() {
     var c = changeOf(ep);
     return '<div class="ep ' + c + '"><b style="min-width:120px">' + esc(ep.g) + '</b>' +
       '<input type="date" data-id="' + ep.id + '" data-f="s" value="' + esc(ep.s) + '"> &rarr; ' +
-      '<input type="date" data-id="' + ep.id + '" data-f="e" value="' + esc(ep.e) + '">' +
-      (ep.ek ? '' : '<span class="muted" style="font-size:12px">end not recorded</span>') +
+      '<input type="date" data-id="' + ep.id + '" data-f="e" value="' + esc(ep.e) + '"' +
+        (ep.ek ? '' : ' disabled title="end unknown: the dashed bar is drawn to this date only to show it"') + '>' +
+      '<label class="unk"><input type="checkbox" data-id="' + ep.id + '" data-f="unk"' + (ep.ek ? '' : ' checked') +
+        '> end unknown</label>' +
       '<span class="chip ' + c + '">' + c + '</span>' +
-      (c === 'changed' ? '<span class="muted" style="font-size:12px">was ' + esc(ep.os) + ' → ' + esc(ep.oe) + '</span>' : '') +
+      (c === 'changed' ? '<span class="muted" style="font-size:12px">was ' + esc(ep.os) + ' → ' + (ep.oek ? esc(ep.oe) : 'end unknown') + '</span>' : '') +
       '<span style="flex:1"></span><button class="ghost small" data-rm="' + ep.id + '">remove</button></div>';
   }).join('') : '<span class="muted">No human-annotated episodes.</span>';
   ((st && st.removed) || []).forEach(function (r, i) {
@@ -708,9 +714,15 @@ $('#episode-panel').addEventListener('change', function (e) {
     st = edit(cur); if (!st) { t.checked = false; return; }
     st.done = t.checked; save(); return;
   }
-  if (!t.dataset.id || !t.value) return;
+  if (!t.dataset.id) return;
+  if (t.dataset.f === 's' && !t.value) return renderEpisodes();     // a start date is required
   st = edit(cur); if (!st) return renderEpisodes();
   var ep = findEp(st, t.dataset.id); if (!ep) return;
+  if (t.dataset.f === 'unk') {                     // end unknown: keep the bar's length, mark the end as not recorded
+    ep.ek = !t.checked;
+    return after(t.checked ? 'end set to unknown' : 'end set to ' + ep.e);
+  }
+  if (t.dataset.f === 'e' && !t.value) { ep.ek = false; return after('end set to unknown'); }   // cleared = unknown
   if (t.dataset.f === 's') ep.s = t.value; else { ep.e = t.value; ep.ek = true; }
   if (ep.e < ep.s) { var x = ep.s; ep.s = ep.e; ep.e = x; }
   after('dates updated');
@@ -802,6 +814,7 @@ function setWindow(ev) {
 function showPatient(id) {
   id = String(id); if (!D.figs[id]) return;
   cur = id; limit = 400; WIN = null;
+  if (S.last !== id) { S.last = id; try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} }
   drawPlot();
   $('#ptSel').value = id;
   $('#pt-counter').textContent = 'Patient ' + (ids.indexOf(id) + 1) + ' of ' + ids.length;
@@ -872,7 +885,7 @@ $('#help-close').onclick = function () { $('#help').close(); };
 $('#who').value = S.reviewer || '';
 if (S.reviewer) setStatus('saved in this browser · Export CSV to send it back', 'ok');
 setMode('move');
-if (ids.length) showPatient(ids[0]);
+if (ids.length) showPatient(ids.indexOf(String(S.last)) >= 0 ? S.last : ids[0]);   // reopen where the reviewer left off
 renderProgress();
 </script>
 </body>
