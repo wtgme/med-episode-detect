@@ -763,14 +763,7 @@ def build_viewers(jobs, records, gold, args, out):
     rec['date'] = ep.parse_dates(rec['date']).dt.normalize()
     names = {v: NORMALISER(v, 'records') for v in rec['drug_name'].dropna().unique()}
     rec['drug'] = rec['drug_name'].map(names)
-    rec['structured'] = viewer.is_structured(rec['source_table'], args.structured_sources)
     print(f"\nBuilding the viewer for {len(ids):,} patients ...")
-    kinds = (rec.assign(source_table=rec['source_table'].fillna('<blank>'))
-             .groupby('source_table')['structured'].agg(['size', 'first']).sort_values('size', ascending=False))
-    print("  viewer: records by source_table (structured = starts with "
-          f"{' / '.join(args.structured_sources) or 'nothing'}; change with --structured-sources):")
-    for src, r in kinds.head(15).iterrows():
-        print(f"      {src!s:>30}  {r['size']:>9,}  {'structured' if r['first'] else 'clinical text'}")
     snippets = {} if args.no_snippets else viewer.read_snippets(
         args.input, rec['row_id'].tolist(), args.snippet_col, args.snippet_chars)
     built = datetime.now().strftime('%Y-%m-%d %H:%M')
@@ -901,9 +894,6 @@ def parse_args():
     a.add_argument('--plot-all', action='store_true',
                    help='viewer: every scored patient (large page; consider --no-snippets)')
     a.add_argument('--no-snippets', action='store_true', help='viewer: leave the snippet text out')
-    a.add_argument('--structured-sources', nargs='*', default=[ep.STRUCTURED_PREFIX],
-                   help="viewer: source_table values (prefixes, any case) that are structured records rather "
-                        f"than mentions in clinical text; default: {ep.STRUCTURED_PREFIX}, as in the pipeline")
     a.add_argument('--snippet-col', default='snippet', help='viewer: column holding the snippet text')
     a.add_argument('--snippet-chars', type=int, default=1500, help='viewer: characters kept per snippet')
     a.add_argument('--workers', type=int, default=None,

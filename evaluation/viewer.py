@@ -52,11 +52,10 @@ def _clean_col(c):
     return str(c).replace('\ufeff', '').strip()
 
 
-def is_structured(source_table, prefixes):
-    """True where source_table starts with one of the prefixes (any case)."""
-    pre = tuple(x.lower() for x in prefixes if x)
-    st = source_table.fillna('').astype(str).str.strip().str.lower()
-    return st.str.startswith(pre) if pre else pd.Series(False, index=source_table.index)
+# Marker shape per source_table value, most frequent first (same on every patient of a page)
+SOURCE_SYMBOLS = ['circle', 'square', 'diamond', 'triangle-up', 'cross', 'x', 'star', 'triangle-down', 'pentagon',
+                  'hexagon']
+NO_SOURCE = '(no source_table)'
 
 
 def _depot(v):
@@ -126,7 +125,7 @@ def read_snippets(path, rows, col='snippet', max_chars=1500):
 # ---------------------------------------------------------------------------
 # Per-patient figure and episode list
 # ---------------------------------------------------------------------------
-def make_patient_figure(pid, rec, gold, pred):
+def make_patient_figure(pid, rec, gold, pred, symbol_of=None):
     """
     rec   the patient's mentions: date, drug (normalised), row_id, used
     gold  the patient's human-annotated episodes: drug, start, stop, order, drug_raw
@@ -180,29 +179,32 @@ def make_patient_figure(pid, rec, gold, pred):
                   f"{g_start:%Y-%m-%d} → {g_end:%Y-%m-%d}<br>no mention of this drug in between"),
             hoverinfo='text', showlegend=False))
 
-    # 4. mentions: dots from clinical text, squares from structured records
-    structured = rec['structured'] if 'structured' in rec else pd.Series(False, index=rec.index)
+    # 4. mentions: one marker shape per source_table value
+    symbol_of = symbol_of or {}
+    src_of = [(_text(v) or NO_SOURCE) for v in rec.get('source_table', pd.Series('', index=rec.index))]
+    src_of = pd.Series(src_of, index=rec.index)
     for m in med_order:
         md = rec[rec['drug'] == m]
         if md.empty:
             continue
-        st = structured.loc[md.index].tolist()
-        info = [' · '.join(x for x in (('structured' if s_ else 'clinical text'), _text(src), _text(dz),
-                                       'depot' if _depot(dp) else '') if x)
-                for s_, src, dz, dp in zip(st, md.get('source_table', [''] * len(md)),
-                                          md.get('dose', [''] * len(md)), md.get('Depot', [''] * len(md)))]
+        srcs = src_of.loc[md.index].tolist()
+        info = [' · '.join(x for x in (src, _text(dz), 'depot' if _depot(dp) else '') if x)
+                for src, dz, dp in zip(srcs, md.get('dose', [''] * len(md)), md.get('Depot', [''] * len(md)))]
         traces.append(go.Scatter(
             x=md['date'], y=[y_of[m]] * len(md), mode='markers',
-            marker=dict(size=[9 if s_ else 8 for s_ in st], color=colour[m], opacity=0.9,
-                        symbol=['square' if s_ else 'circle' for s_ in st], line=dict(color='white', width=0.8)),
-            customdata=md['row_id'].astype(int).tolist(), name=_fmt_med(m), legendgroup=m,
+            marker=dict(size=8, color=colour[m], opacity=0.9,
+                        symbol=[symbol_of.get(x, 'circle') for x in srcs], line=dict(color='white', width=0.8)),
+            customdata=md['row_id'].astype(int).tolist(), name=_fmt_med(m), legendgroup=m, showlegend=False,
             text=[html_mod.escape(t) for t in info],
             hovertemplate=f"<b>{html_mod.escape(_fmt_med(m))}</b><br>Date: %{{x|%Y-%m-%d}}"
                           "<br>%{text}<br>click to see it in the list<extra></extra>"))
-    if structured.any():
-        for nm, sym in (('Clinical text (dot)', 'circle'), ('Structured record (square)', 'square')):
-            traces.append(go.Scatter(x=[None], y=[None], mode='markers', name=nm,
-                                     marker=dict(size=9, color='#888', symbol=sym)))
+        traces.append(go.Scatter(      # legend entry for the drug: its colour, plain dot whatever the sources
+            x=[None], y=[None], mode='markers', name=_fmt_med(m), legendgroup=m,
+            marker=dict(size=8, color=colour[m], symbol='circle')))
+    if len(symbol_of) > 1:                     # a legend entry per source in this patient
+        for src in [x for x in symbol_of if x in set(src_of)]:
+            traces.append(go.Scatter(x=[None], y=[None], mode='markers', name=src,
+                                     marker=dict(size=9, color='#888', symbol=symbol_of[src])))
 
     traces.append(go.Scatter(x=[None], y=[None], mode='markers', name='Algorithm episode (thin bar)', meta='pipeline',
                              marker=dict(size=9, color='rgba(120,120,120,0.35)', symbol='square')))
@@ -273,16 +275,21 @@ def build_payload(ids, records, gold, pred, snippets):
     empty_r, empty_g, empty_p = records.iloc[0:0], gold.iloc[0:0], pred.iloc[0:0]
 
     figs, episodes, mentions = {}, {}, {}
+    shown = records[records['patient_id'].isin(keep)]
+    srcs = (shown['source_table'] if 'source_table' in shown else pd.Series('', index=shown.index))
+    srcs = srcs.map(lambda v: _text(v) or NO_SOURCE).value_counts().index.tolist()
+    symbol_of = {x: SOURCE_SYMBOLS[i % len(SOURCE_SYMBOLS)] for i, x in enumerate(srcs)}
     for k, pid in enumerate(ids):
         print(f"  viewer: patient {k + 1}/{len(ids)} ...", end='\r')
         r = rec_by.get(pid, empty_r)
-        fig, items, colour = make_patient_figure(pid, r, gold_by.get(pid, empty_g), pred_by.get(pid, empty_p))
+        fig, items, colour = make_patient_figure(pid, r, gold_by.get(pid, empty_g), pred_by.get(pid, empty_p),
+                                                symbol_of)
         figs[pid] = fig
         episodes[pid] = items
         mentions[pid] = [{'i': int(x['row_id']), 'd': _iso(x['date']), 'g': _fmt_med(x['drug']),
                           'raw': _text(x['drug_name']),
                           'c': colour.get(x['drug'], '#888'), 'tx': snippets.get(int(x['row_id'])),
-                          'st': bool(x.get('structured', False)), 'src': _text(x.get('source_table')),
+                          'src': _text(x.get('source_table')) or NO_SOURCE,
                           'dz': _text(x.get('dose')), 'dp': _depot(x.get('Depot'))}
                          for x in r.sort_values(['date', 'row_id']).to_dict('records')
                          if pd.notna(x['date']) and pd.notna(x['drug'])]
@@ -360,7 +367,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     .mn .d { font-weight: bold; margin-right: 8px; }
     .mn .dose { color: #333; margin-left: 4px; }
     .mn .tag { font-size: 11px; padding: 1px 7px; border-radius: 9px; margin-left: 6px; white-space: nowrap; }
-    .mn .tag.st { background: #e4ecf7; color: #234a7a; } .mn .tag.nt { background: #f0f0f0; color: #666; }
+    .mn .tag.src { background: #e4ecf7; color: #234a7a; }
     .mn .tag.depot { background: #f3e6f7; color: #6a2a80; }
     .mn .tx { margin-top: 4px; font: 12.5px/1.55 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; word-wrap: break-word; color: #2c2c2a; }
     mark { background: #fdf1ba; padding: 0 1px; }
@@ -383,7 +390,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <strong style="font-size:13px">Legend:</strong>
   <div class="li"><div class="sw" style="background:rgba(220,30,30,0.28);border:2px solid red;"></div>Human annotation (dashed: no stop date)</div>
   <div class="li"><div class="sw" style="border:1.5px dashed rgba(220,30,30,0.45);"></div>Its original position, before your change</div>
-  <div class="li"><div style="width:10px;height:10px;border-radius:50%;background:#636efa;opacity:0.85;"></div>Mentions: dot = clinical text, square = structured record</div>
+  <div class="li"><div style="width:10px;height:10px;border-radius:50%;background:#636efa;opacity:0.85;"></div>Mentions (marker shape = source_table)</div>
   <div class="li"><div style="width:20px;height:6px;border-radius:2px;background:rgba(80,95,125,0.20);border:1px solid rgba(80,95,125,0.6);"></div>
     Algorithm episode (only with "show algorithm episodes"; dotted: mention gap &gt; __GAP__ days)</div>
 </div>
@@ -406,8 +413,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
      <b>left edge is the start</b> and the <b>right edge is the end</b>. A dashed outline means the annotation has
      no stop date. After you change or remove an episode, a faint dashed outline shows where it was.
      The algorithm's episodes are hidden so they do not steer the review; tick <b>show algorithm episodes</b> to compare
-     (thin faint bars under the dots). Dots are mentions in clinical text, squares are structured records;
-     click one to find it in the list under the plot, where you can also show one kind only.</p>
+     (thin faint bars under the dots). Each marker is one record; its shape shows its source_table.
+     Click one to find it in the list under the plot, where you can also show one source only.</p>
   <ul>
     <li><b>Change the dates</b>: drag a red bar's left edge (start) or right edge (end); drag its middle to move it.</li>
     <li><b>Add an episode</b>: press <b>Add episode</b>, then drag along the drug's row from the start to the end.</li>
@@ -450,11 +457,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <div class="mhead">
     <b>Mentions</b>
     <select id="drugSel"></select>
-    <select id="srcSel">
-      <option value="">all sources</option>
-      <option value="s">structured records only</option>
-      <option value="n">clinical text only</option>
-    </select>
+    <select id="srcSel"></select>
     <span id="m-count" class="muted"></span>
   </div>
   <div id="mentions"></div>
@@ -862,12 +865,17 @@ function showPatient(id) {
   (D.mentions[id] || []).forEach(function (m) { if (drugs.indexOf(m.g) < 0) drugs.push(m.g); });
   $('#drugSel').innerHTML = '<option value="">all drugs</option>' +
     drugs.map(function (g) { return '<option value="' + esc(g) + '">' + esc(g) + '</option>'; }).join('');
+  var srcs = {};                                   // source_table values of this patient, with counts
+  (D.mentions[id] || []).forEach(function (m) { srcs[m.src] = (srcs[m.src] || 0) + 1; });
+  $('#srcSel').innerHTML = '<option value="">all sources</option>' +
+    Object.keys(srcs).sort(function (a, b) { return srcs[b] - srcs[a]; }).map(function (x) {
+      return '<option value="' + esc(x) + '">' + esc(x) + ' (' + srcs[x] + ')</option>'; }).join('');
   renderMentions();
 }
 function renderMentions() {
   var all = D.mentions[cur] || [], g = $('#drugSel').value, src = $('#srcSel').value;
   var shown = all.filter(function (m) {
-    return (!g || m.g === g) && (!src || (src === 's') === !!m.st) && (!WIN || (m.d >= WIN[0] && m.d <= WIN[1]));
+    return (!g || m.g === g) && (!src || m.src === src) && (!WIN || (m.d >= WIN[0] && m.d <= WIN[1]));
   });
   $('#m-count').innerHTML = esc(shown.length + ' of ' + all.length + ' mentions') +
     (WIN ? ' · ' + esc(WIN[0] + ' to ' + WIN[1]) + ' (the period shown in the plot) ' +
@@ -880,8 +888,7 @@ function renderMentions() {
       (m.raw && m.raw.toLowerCase() !== m.g.toLowerCase() ? ' <span class="muted">(' + esc(m.raw) + ')</span>' : '') +
       (m.dz ? ' <span class="dose">' + esc(m.dz) + '</span>' : '') +
       (m.dp ? ' <span class="tag depot">depot</span>' : '') +
-      ' <span class="tag ' + (m.st ? 'st' : 'nt') + '">' + (m.st ? '&#9632; structured' : '&#9679; clinical text') +
-        (m.src ? ' · ' + esc(m.src) : '') + '</span>' +
+      ' <span class="tag src">' + esc(m.src) + '</span>' +
       (m.tx ? '<div class="tx">' + hl(m.tx, [m.g, m.raw]) + '</div>' : '') + '</div>';
   }).join('');
   if (shown.length > limit) h += '<p><button id="more">show ' + (shown.length - limit) + ' more</button></p>';

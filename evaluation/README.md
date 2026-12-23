@@ -51,7 +51,6 @@ Useful options:
 | `--plot-sample N`, `--sample-seed` | off | Patients in the viewer: a random sample of N scored patients (for clinician review) |
 | `--plot-n`, `--plot-ids`, `--plot-all` | 50 | Patients in the viewer: the N with the lowest episode F1, plus any brcids you name, or every scored patient |
 | `--no-snippets`, `--snippet-col`, `--snippet-chars` | `snippet`, 1500 | Snippet text in the viewer |
-| `--structured-sources` | `supplementary` | `source_table` values (prefixes) shown as structured records in the viewer |
 | `--date-from / --date-to` | from CONFIG | Passed to the pipeline's date window |
 
 ## What comes from the pipeline
@@ -212,21 +211,14 @@ the patient last viewed.
   - Tick **show algorithm episodes** for the pipeline's episodes as thin grey bars under
     the dots. Hover one for its mentions, purity and max gap; a dotted line marks the
     largest mention gap inside it when it is longer than 365 days.
-  - Each record is a marker: a **dot** for a mention in clinical text, a **square** for a
-    structured record. Hover for source, dose and depot; click to find it in the list.
+  - Each record is a marker in its drug's colour; its shape shows its `source_table`
+    (legend). Hover for source, dose and depot; click to find it in the list.
 - **Episodes.** The human-annotated episodes with their dates (editable, with an
   **end unknown** option), and the pipeline's episodes when shown.
 - **Mentions.** Every record in date order with its snippet (drug name highlighted),
-  dose, a **depot** tag, and its source: *structured* or *clinical text*, followed by the
-  `source_table` value. Filter by drug and by source (structured records only / clinical
-  text only). Zoom or pan the timeline to list only the period shown; double-click the
+  dose, a **depot** tag, and its `source_table`. Filter by drug and by `source_table`.
+  Zoom or pan the timeline to list only the period shown; double-click the
   plot or press **show all dates** to list everything again.
-
-A record counts as structured when its `source_table` starts with one of
-`--structured-sources` (default `supplementary`, as in the pipeline; any case). When the
-page is built, the script prints how many records each `source_table` value has and how
-it was classified, so check that list and pass your own values if needed, e.g.
-`--structured-sources supplementary prescriptions`.
 
 ## Clinician review
 
