@@ -201,20 +201,24 @@ positive number means the pipeline ends the episode later.
 ## Viewer (`timelines_<pen>.html`)
 
 One page per penalty that opens in any browser and works offline. It shows one
-patient at a time, lowest episode F1 first. Pick a patient from the menu or use
-Prev / Next.
+patient at a time, lowest episode F1 first (or a random sample with `--plot-sample`).
+Pick a patient from the menu or use Prev / Next; after a refresh the page reopens at
+the patient last viewed.
 
 - **Timeline.** One row per drug.
-  - Coloured boxes are pipeline episodes. Hover one for its mentions, purity and max gap;
-    values worth a second look are shown in red.
-  - A red dotted bar marks the largest mention gap inside a pipeline episode, when it is
-    longer than 365 days.
-  - Red vertical lines are the human-annotated episode boundaries, on that drug's row. An
-    end line appears only where `STOP_DATE` was recorded.
-  - Dots are mentions; click one to jump to its snippet.
-- **Episodes.** The pipeline and human-annotated episodes, listed.
-- **Mentions.** Every mention in date order with its snippet, with the drug name
-  highlighted. Filter by drug.
+  - Red bars are the human-annotated episodes: left edge = start, right edge = end;
+    dashed when the annotation has no stop date. They can be corrected (see Clinician review).
+  - Tick **show algorithm episodes** for the pipeline's episodes as thin grey bars under
+    the dots. Hover one for its mentions, purity and max gap; a dotted line marks the
+    largest mention gap inside it when it is longer than 365 days.
+  - Each record is a marker in its drug's colour; its shape shows its `source_table`
+    (legend). Hover for source, dose and depot; click to find it in the list.
+- **Episodes.** The human-annotated episodes with their dates (editable, with an
+  **end unknown** option), and the pipeline's episodes when shown.
+- **Mentions.** Every record in date order with its snippet (drug name highlighted),
+  dose, a **depot** tag, and its `source_table`. Filter by drug and by `source_table`.
+  Zoom or pan the timeline to list only the period shown; double-click the
+  plot or press **show all dates** to list everything again.
 
 ## Clinician review
 
