@@ -271,12 +271,13 @@ def load_input(path, keep_status=None, keep_tense=None):
     return out[keep_cols]
 
 
-def load_gold(path, dayfirst, extra_cols=()):
+def load_gold(path, dayfirst, extra_cols=(), optional_cols=()):
     print(f"\nReading human annotation: {path}")
     g = pd.read_csv(path, sep=None, engine='python', dtype=str,
                     na_values=NULL_TOKENS, keep_default_na=True)
     cols = {c.strip().lower(): c for c in g.columns}
     missing = [c for c in list(GOLD_COLS) + list(extra_cols) if c.lower() not in cols]
+    extra_cols = list(extra_cols) + [c for c in optional_cols if c and c.lower() in cols and c not in extra_cols]
     if missing:
         sys.exit(f"Annotation file is missing columns {missing}; found {list(g.columns)}")
     g = g[[cols[c.lower()] for c in list(GOLD_COLS) + list(extra_cols)]]
@@ -296,6 +297,7 @@ def load_gold(path, dayfirst, extra_cols=()):
         'stop': parse_gold_dates(g['STOP_DATE'], dayfirst, 'gold STOP_DATE'),
         **{f'x:{c}': g[f'x:{c}'] for c in extra_cols},
     })
+    out.attrs['extra_cols'] = extra_cols
     out = out.sort_values(['patient_id', 'order', 'start'], na_position='last').reset_index(drop=True)
     print(f"  START_DATE missing: {out['start'].isna().sum():,}   "
           f"STOP_DATE missing (unknown/ongoing): {out['stop'].isna().sum():,}")
@@ -379,6 +381,28 @@ def record_spans(records, args):
 # ---------------------------------------------------------------------------
 # Evaluation scopes
 # ---------------------------------------------------------------------------
+def classify_ends(gold, switch_days=30):
+    """
+    How each annotated episode ended:
+      switch        STOP_DATE recorded and another drug's episode starts within
+                    switch_days of it
+      stop          STOP_DATE recorded, no switch
+      not_recorded  no STOP_DATE
+    """
+    kind = pd.Series('not_recorded', index=gold.index)
+    for _, g in gold[gold['dated']].groupby('patient_id'):
+        for i, e in g[g['end_known']].iterrows():
+            others = g[(g['drug'] != e['drug']) & g['start'].notna()]
+            near = (others['start'] - e['end']).abs() <= pd.Timedelta(days=switch_days)
+            kind.at[i] = 'switch' if near.any() else 'stop'
+    gold = gold.copy()
+    gold['end_kind'] = kind
+    known = gold[gold['dated'] & gold['end_known']]
+    print(f"  annotated ends: {known['end_kind'].value_counts().to_dict()} "
+          f"(switch = another drug starts within {switch_days} days)")
+    return gold
+
+
 def followup_ends(gold, args):
     """
     Per patient: the date annotated follow-up ended, or None when no option is set.
@@ -484,9 +508,12 @@ def match_overlap(g, p):
     return rows[keep], cols[keep], iou[rows, cols][keep]
 
 
-def match_start(g, p, tol):
-    """One-to-one matching: same drug and |start difference| <= tol days, minimising the difference."""
-    d = np.abs(to_days(g['start'])[:, None] - to_days(p['start'])[None])
+def match_start(g, p, tol, by=('start',)):
+    """
+    One-to-one matching: same drug and |date difference| <= tol days for every
+    column in `by` ('start', 'end' or both), minimising the largest difference.
+    """
+    d = np.max([np.abs(to_days(g[c])[:, None] - to_days(p[c])[None]) for c in by], axis=0)
     ok = (np.asarray(g['drug'], dtype=object)[:, None] == np.asarray(p['drug'], dtype=object)[None]) & (d <= tol)
     if not ok.any():
         return 0
@@ -549,6 +576,13 @@ def evaluate_scope(gold_s, pred_s, patients, has_pred, tols):
         r['first_drug_match'] = bool(seq_g and seq_p and seq_g[0] == seq_p[0])
         r['first_start_diff_days'] = ((p['start'].iloc[0] - g['start'].iloc[0]).days
                                       if len(g) and len(p) else np.nan)
+        # First antipsychotic's duration: same first drug, annotated stop recorded
+        r['first_dur_gold'] = r['first_dur_pred'] = r['first_end_diff_days'] = np.nan
+        if len(g) and len(p) and r['first_drug_match'] and g['end_known'].iloc[0]:
+            g0, p0 = g.iloc[0], p.iloc[0]
+            r['first_dur_gold'] = (g0['end'] - g0['start']).days
+            r['first_dur_pred'] = (p0['end'] - p0['start']).days
+            r['first_end_diff_days'] = (p0['end'] - g0['end']).days
 
         # Episode matching
         mg = mp = np.array([], dtype=int)
@@ -557,8 +591,12 @@ def evaluate_scope(gold_s, pred_s, patients, has_pred, tols):
             mg, mp, miou = match_overlap(g, p)
         r['tp_overlap'] = len(mg)
         r['tp_iou50'] = int((miou >= 0.5).sum())
+        gk = g[g['end_known']]
+        r['n_gold_known_end'] = len(gk)
         for t in tols:
             r[f'tp_start{t}'] = match_start(g, p, t) if len(g) and len(p) else 0
+            r[f'tp_end{t}'] = match_start(gk, p, t, by=('end',)) if len(gk) and len(p) else 0
+            r[f'tp_startend{t}'] = match_start(gk, p, t, by=('start', 'end')) if len(gk) and len(p) else 0
         r.update(day_level(g, p))
         rows.append(r)
 
@@ -567,14 +605,16 @@ def evaluate_scope(gold_s, pred_s, patients, has_pred, tols):
         for gi, ge_ in g.iterrows():
             row = dict(patient_id=pid, gold_order=ge_['order'], gold_drug_raw=ge_['drug_raw'],
                        gold_drug=ge_['drug'], gold_start=ge_['start'], gold_stop_raw=ge_['stop_raw'],
-                       gold_end_used=ge_['end'], gold_end_rule=ge_['end_rule'])
+                       gold_end_used=ge_['end'], gold_end_rule=ge_['end_rule'], gold_end_kind=ge_['end_kind'])
             if gi in gi_matched:
                 pi, iou = gi_matched[gi]
                 pe_ = p.loc[pi]
                 row.update(status='matched', pred_order=pe_['order'], pred_medication=pe_['medication'],
                            pred_drug=pe_['drug'], pred_start=pe_['start'], pred_end=pe_['end'], iou=iou,
                            start_diff_days=(pe_['start'] - ge_['start']).days,
-                           end_diff_days=(pe_['end'] - ge_['end']).days if ge_['end_known'] else np.nan)
+                           end_diff_days=(pe_['end'] - ge_['end']).days if ge_['end_known'] else np.nan,
+                           end_diff_lastdoc_days=((pe_['end'] - ge_['lastdoc']).days
+                                                  if pd.notna(ge_.get('lastdoc')) else np.nan))
             else:
                 row['status'] = 'missed'
             pairs.append(row)
@@ -591,8 +631,8 @@ def evaluate_scope(gold_s, pred_s, patients, has_pred, tols):
     pp = pd.DataFrame(rows)
     pp['ep_f1_overlap'] = [prf(a, b, c)[2] for a, b, c in zip(pp['tp_overlap'], pp['n_pred'], pp['n_gold_dated'])]
     cols = ['patient_id', 'status', 'gold_order', 'gold_drug_raw', 'gold_drug', 'gold_start', 'gold_stop_raw',
-            'gold_end_used', 'gold_end_rule', 'pred_order', 'pred_medication', 'pred_drug', 'pred_start',
-            'pred_end', 'iou', 'start_diff_days', 'end_diff_days']
+            'gold_end_used', 'gold_end_rule', 'gold_end_kind', 'pred_order', 'pred_medication', 'pred_drug',
+            'pred_start', 'pred_end', 'iou', 'start_diff_days', 'end_diff_days', 'end_diff_lastdoc_days']
     return pp, pd.DataFrame(pairs).reindex(columns=cols)
 
 
@@ -609,6 +649,10 @@ def pooled(pp, tols):
     m['day_agreement'] = s['day_agree'] / s['day_union'] if s['day_union'] else np.nan
     m['first_drug_acc'] = pp['first_drug_match'].mean()
     m['seq_exact'] = pp['seq_exact'].mean()
+    for t in tols:   # share of annotated stops the pipeline ends near (same drug, one-to-one)
+        nk = s.get('n_gold_known_end', 0)
+        m[f'end_recall{t}'] = s.get(f'tp_end{t}', 0) / nk if nk else np.nan
+        m[f'startend_recall{t}'] = s.get(f'tp_startend{t}', 0) / nk if nk else np.nan
     return m
 
 
@@ -651,15 +695,41 @@ def aggregate(pp, pairs, tols, n_boot, seed=0):
     out['matched_end_n_known'] = len(ed)
     out['matched_end_diff_median'] = ed.median()
     out['matched_end_absdiff_median'] = ed.abs().median()
+    out['matched_end_absdiff_IQR'] = (f"{ed.abs().quantile(.25):.0f}-{ed.abs().quantile(.75):.0f}" if len(ed) else '')
+    out['matched_end_later'] = (ed > 0).mean() if len(ed) else np.nan
+    out['matched_end_earlier'] = (ed < 0).mean() if len(ed) else np.nan
+    for t in sorted(set(tols) | {180}):
+        out[f'matched_end_within{t}'] = (ed.abs() <= t).mean() if len(ed) else np.nan
+
+    T = max(tols)
+    for name, x in [('switch', mt.loc[mt['gold_end_kind'] == 'switch', 'end_diff_days']),
+                    ('stop', mt.loc[mt['gold_end_kind'] == 'stop', 'end_diff_days']),
+                    ('lastdoc', mt['end_diff_lastdoc_days'])]:
+        x = x.dropna()
+        out[f'matched_end_{name}_n'] = len(x) if len(x) else np.nan
+        out[f'matched_end_{name}_absdiff_median'] = x.abs().median()
+        out[f'matched_end_{name}_diff_median'] = x.median()
+        out[f'matched_end_{name}_within{T}'] = (x.abs() <= T).mean() if len(x) else np.nan
+    # First antipsychotic's duration
+    fdur = pp[['first_dur_gold', 'first_dur_pred']].dropna()
+    dd = fdur['first_dur_pred'] - fdur['first_dur_gold']
+    out['first_dur_n'] = len(fdur)
+    out['first_dur_absdiff_median'] = dd.abs().median()
+    out['first_dur_diff_median'] = dd.median()
+    for t in tols:
+        out[f'first_dur_within{t}'] = (dd.abs() <= t).mean() if len(dd) else np.nan
+    out['first_dur_spearman'] = (spearmanr(fdur['first_dur_gold'], fdur['first_dur_pred'])[0]
+                                 if len(fdur) > 2 else np.nan)
     # Patient-level bootstrap CIs
     if n_boot and len(pp) > 1:
         rng = np.random.default_rng(seed)
-        boot = {k: [] for k in BOOT_METRICS}
+        keys = BOOT_METRICS + [f'end_recall{max(tols)}']
+        boot = {k: [] for k in keys}
         for _ in range(n_boot):
             m = pooled(pp.iloc[rng.integers(0, len(pp), len(pp))], tols)
-            for k in BOOT_METRICS:
+            for k in keys:
                 boot[k].append(m[k])
-        for k in BOOT_METRICS:
+        for k in keys:
             out[f'{k}_CI95'] = f"{np.nanpercentile(boot[k], 2.5):.3f}-{np.nanpercentile(boot[k], 97.5):.3f}"
     return out
 
@@ -803,6 +873,9 @@ def parse_args():
                    help='annotation column holding the follow-up start date (e.g. accepted_date); '
                         'use with --followup-months')
     a.add_argument('--followup-months', type=int, help='follow-up length in months after --followup-start-col')
+    a.add_argument('--gold-lastdoc-col', default='DRUG_LASTDOCUMENTDATE',
+                   help="annotation column with the drug's last document date; pipeline ends are also "
+                        "compared with it when the file has it ('' to skip)")
     a.add_argument('--null-stop', choices=['next_start', 'censor'], default='next_start',
                    help='how a NULL STOP_DATE is filled for overlap metrics (see README)')
     a.add_argument('--drug-map', help='optional CSV with columns raw_name,normalised to override name mapping')
@@ -861,7 +934,7 @@ def main():
     NORMALISER = DrugNormaliser(overrides)
 
     # ---- Load both sources and restrict to common patients ----------------
-    gold = load_gold(args.gold, args.gold_dayfirst, extra_cols)
+    gold = load_gold(args.gold, args.gold_dayfirst, extra_cols, optional_cols=[args.gold_lastdoc_col])
     records = load_input(args.input, args.keep_status, args.keep_tense)
 
     common = sorted(set(gold['patient_id']) & set(records['patient_id']))
@@ -882,6 +955,12 @@ def main():
     if cap is not None:   # an episode still ongoing is known only up to the end of follow-up
         censor = pd.concat([censor, cap.rename('cap')], axis=1).min(axis=1)
     gold = fill_gold_ends(gold, censor, args.null_stop)
+    gold = classify_ends(gold)
+    ld = args.gold_lastdoc_col
+    if ld and f'x:{ld}' in gold.columns:
+        gold['lastdoc'] = parse_gold_dates(gold[f'x:{ld}'], args.gold_dayfirst, f'gold {ld}')
+    else:
+        gold['lastdoc'] = pd.NaT
     windows = common_windows(gold, rec_span, cap)
     print(f"  {len(windows):,} patients have a period covered by both sources (common window)")
 
@@ -1010,10 +1089,33 @@ def make_report(summary, tols, n_common, only_gold, only_input, out, cap_how=Non
     ] + [(f'Episode F1 (same drug, start +/-{t} days)', f'ep_start{t}_F1', 'num') for t in tols] + [
         ('Matched |start diff| median (days)', 'matched_start_absdiff_median', 'day'),
         ('Matched |start diff| IQR (days)', 'matched_start_absdiff_IQR', 'str'),
-        ('Matched |end diff| median (days, known stops)', 'matched_end_absdiff_median', 'day'),
         ('Day-level drug F1', 'day_F1', 'num'),
         ('  95% CI', 'day_F1_CI95', 'str'),
         ('Day-level exact drug-set agreement', 'day_agreement', 'pct'),
+        ('END OF EPISODE (annotated STOP_DATE recorded)', None, 'head'),
+        ('Matched episodes with a recorded stop', 'matched_end_n_known', 'int'),
+        ('  |end diff| median (days)', 'matched_end_absdiff_median', 'day'),
+        ('  |end diff| IQR (days)', 'matched_end_absdiff_IQR', 'str'),
+        ('  end diff, signed median (pipeline - annotation)', 'matched_end_diff_median', 'day'),
+        ('  pipeline ends later than the annotation', 'matched_end_later', 'pct'),
+        ('  pipeline ends earlier than the annotation', 'matched_end_earlier', 'pct'),
+    ] + [(f'  end within {t} days', f'matched_end_within{t}', 'pct') for t in sorted(set(tols) | {180})] + [
+    ] + [row for name, desc in [('switch', 'Annotation ended at a switch'),
+                                ('stop', 'Annotation ended at a stop (no switch)'),
+                                ('lastdoc', 'Compared with DRUG_LASTDOCUMENTDATE instead')]
+         for row in [(desc, f'matched_end_{name}_n', 'int'),
+                     ('  |end diff| median (days)', f'matched_end_{name}_absdiff_median', 'day'),
+                     ('  end diff, signed median', f'matched_end_{name}_diff_median', 'day'),
+                     (f'  end within {max(tols)} days', f'matched_end_{name}_within{max(tols)}', 'pct')]] + [(f'Annotated stops found, end within +/-{t} days', f'end_recall{t}', 'pct') for t in tols] + [
+        ('  95% CI', f'end_recall{max(tols)}_CI95', 'str'),
+    ] + [(f'Annotated episodes found, start and end within +/-{t} days', f'startend_recall{t}', 'pct')
+         for t in tols] + [
+        ('FIRST ANTIPSYCHOTIC DURATION (same first drug, stop recorded)', None, 'head'),
+        ('  patients', 'first_dur_n', 'int'),
+        ('  |duration diff| median (days)', 'first_dur_absdiff_median', 'day'),
+        ('  duration diff, signed median (pipeline - annotation)', 'first_dur_diff_median', 'day'),
+    ] + [(f'  duration within {t} days', f'first_dur_within{t}', 'pct') for t in tols] + [
+        ('  Spearman correlation of durations', 'first_dur_spearman', 'num'),
     ]
     lines = ["EVALUATION OF episode_pipe AGAINST HUMAN ANNOTATION", "=" * 64,
              f"Common patients: {n_common:,}  (only in annotation: {only_gold:,}; "
@@ -1033,7 +1135,9 @@ def make_report(summary, tols, n_common, only_gold, only_input, out, cap_how=Non
         lines.append(f"Scope: {scope} ({desc})")
         lines.append(' ' * w + ''.join(f"{c:>{cw}}" for c in t.index))
         for label, key, kind in rows:
-            if key in t.columns:
+            if kind == 'head':
+                lines.append(label)
+            elif key in t.columns and t[key].notna().any():
                 lines.append(f"{label:<{w}}" + ''.join(f"{f(t.at[c, key], kind):>{cw}}" for c in t.index))
         lines.append('')
     if (summary['subset'] == 'dev').any():
