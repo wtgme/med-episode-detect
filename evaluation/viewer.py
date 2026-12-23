@@ -52,6 +52,21 @@ def _clean_col(c):
     return str(c).replace('\ufeff', '').strip()
 
 
+def is_structured(source_table, prefixes):
+    """True where source_table starts with one of the prefixes (any case)."""
+    pre = tuple(x.lower() for x in prefixes if x)
+    st = source_table.fillna('').astype(str).str.strip().str.lower()
+    return st.str.startswith(pre) if pre else pd.Series(False, index=source_table.index)
+
+
+def _depot(v):
+    return str(v).strip().lower() in {'1', '1.0', 'true', 'yes', 'y', 't'}
+
+
+def _text(v):
+    return v.strip() if isinstance(v, str) and v.strip() else ''
+
+
 def _fmt_med(med):
     return str(med).title()
 
@@ -165,17 +180,29 @@ def make_patient_figure(pid, rec, gold, pred):
                   f"{g_start:%Y-%m-%d} → {g_end:%Y-%m-%d}<br>no mention of this drug in between"),
             hoverinfo='text', showlegend=False))
 
-    # 4. mentions
+    # 4. mentions: dots from clinical text, squares from structured records
+    structured = rec['structured'] if 'structured' in rec else pd.Series(False, index=rec.index)
     for m in med_order:
         md = rec[rec['drug'] == m]
         if md.empty:
             continue
+        st = structured.loc[md.index].tolist()
+        info = [' · '.join(x for x in (('structured' if s_ else 'clinical text'), _text(src), _text(dz),
+                                       'depot' if _depot(dp) else '') if x)
+                for s_, src, dz, dp in zip(st, md.get('source_table', [''] * len(md)),
+                                          md.get('dose', [''] * len(md)), md.get('Depot', [''] * len(md)))]
         traces.append(go.Scatter(
             x=md['date'], y=[y_of[m]] * len(md), mode='markers',
-            marker=dict(size=8, color=colour[m], opacity=0.9, line=dict(color='white', width=0.8)),
+            marker=dict(size=[9 if s_ else 8 for s_ in st], color=colour[m], opacity=0.9,
+                        symbol=['square' if s_ else 'circle' for s_ in st], line=dict(color='white', width=0.8)),
             customdata=md['row_id'].astype(int).tolist(), name=_fmt_med(m), legendgroup=m,
+            text=[html_mod.escape(t) for t in info],
             hovertemplate=f"<b>{html_mod.escape(_fmt_med(m))}</b><br>Date: %{{x|%Y-%m-%d}}"
-                          "<br>click for the snippet<extra></extra>"))
+                          "<br>%{text}<br>click to see it in the list<extra></extra>"))
+    if structured.any():
+        for nm, sym in (('Clinical text (dot)', 'circle'), ('Structured record (square)', 'square')):
+            traces.append(go.Scatter(x=[None], y=[None], mode='markers', name=nm,
+                                     marker=dict(size=9, color='#888', symbol=sym)))
 
     traces.append(go.Scatter(x=[None], y=[None], mode='markers', name='Algorithm episode (thin bar)', meta='pipeline',
                              marker=dict(size=9, color='rgba(120,120,120,0.35)', symbol='square')))
@@ -252,11 +279,13 @@ def build_payload(ids, records, gold, pred, snippets):
         fig, items, colour = make_patient_figure(pid, r, gold_by.get(pid, empty_g), pred_by.get(pid, empty_p))
         figs[pid] = fig
         episodes[pid] = items
-        mentions[pid] = [{'i': int(x.row_id), 'd': _iso(x.date), 'g': _fmt_med(x.drug),
-                          'raw': x.drug_name if isinstance(x.drug_name, str) else '',
-                          'c': colour.get(x.drug, '#888'), 'tx': snippets.get(int(x.row_id))}
-                         for x in r.sort_values(['date', 'row_id']).itertuples(index=False)
-                         if pd.notna(x.date) and pd.notna(x.drug)]
+        mentions[pid] = [{'i': int(x['row_id']), 'd': _iso(x['date']), 'g': _fmt_med(x['drug']),
+                          'raw': _text(x['drug_name']),
+                          'c': colour.get(x['drug'], '#888'), 'tx': snippets.get(int(x['row_id'])),
+                          'st': bool(x.get('structured', False)), 'src': _text(x.get('source_table')),
+                          'dz': _text(x.get('dose')), 'dp': _depot(x.get('Depot'))}
+                         for x in r.sort_values(['date', 'row_id']).to_dict('records')
+                         if pd.notna(x['date']) and pd.notna(x['drug'])]
     print()
     return {'figs': figs, 'episodes': episodes, 'mentions': mentions}
 
@@ -329,6 +358,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     .mn { border-left: 4px solid #ccc; padding: 6px 10px; margin: 6px 0; background: #fafbfc; border-radius: 4px; }
     .mn.flash { box-shadow: 0 0 0 3px #f7d774; }
     .mn .d { font-weight: bold; margin-right: 8px; }
+    .mn .dose { color: #333; margin-left: 4px; }
+    .mn .tag { font-size: 11px; padding: 1px 7px; border-radius: 9px; margin-left: 6px; white-space: nowrap; }
+    .mn .tag.st { background: #e4ecf7; color: #234a7a; } .mn .tag.nt { background: #f0f0f0; color: #666; }
+    .mn .tag.depot { background: #f3e6f7; color: #6a2a80; }
     .mn .tx { margin-top: 4px; font: 12.5px/1.55 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; word-wrap: break-word; color: #2c2c2a; }
     mark { background: #fdf1ba; padding: 0 1px; }
     .muted { color: #888; }
@@ -350,7 +383,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <strong style="font-size:13px">Legend:</strong>
   <div class="li"><div class="sw" style="background:rgba(220,30,30,0.28);border:2px solid red;"></div>Human annotation (dashed: no stop date)</div>
   <div class="li"><div class="sw" style="border:1.5px dashed rgba(220,30,30,0.45);"></div>Its original position, before your change</div>
-  <div class="li"><div style="width:10px;height:10px;border-radius:50%;background:#636efa;opacity:0.85;"></div>Mentions</div>
+  <div class="li"><div style="width:10px;height:10px;border-radius:50%;background:#636efa;opacity:0.85;"></div>Mentions: dot = clinical text, square = structured record</div>
   <div class="li"><div style="width:20px;height:6px;border-radius:2px;background:rgba(80,95,125,0.20);border:1px solid rgba(80,95,125,0.6);"></div>
     Algorithm episode (only with "show algorithm episodes"; dotted: mention gap &gt; __GAP__ days)</div>
 </div>
@@ -373,7 +406,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
      <b>left edge is the start</b> and the <b>right edge is the end</b>. A dashed outline means the annotation has
      no stop date. After you change or remove an episode, a faint dashed outline shows where it was.
      The algorithm's episodes are hidden so they do not steer the review; tick <b>show algorithm episodes</b> to compare
-     (thin faint bars under the dots). Click a dot to read its note.</p>
+     (thin faint bars under the dots). Dots are mentions in clinical text, squares are structured records;
+     click one to find it in the list under the plot, where you can also show one kind only.</p>
   <ul>
     <li><b>Change the dates</b>: drag a red bar's left edge (start) or right edge (end); drag its middle to move it.</li>
     <li><b>Add an episode</b>: press <b>Add episode</b>, then drag along the drug's row from the start to the end.</li>
@@ -416,6 +450,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <div class="mhead">
     <b>Mentions</b>
     <select id="drugSel"></select>
+    <select id="srcSel">
+      <option value="">all sources</option>
+      <option value="s">structured records only</option>
+      <option value="n">clinical text only</option>
+    </select>
     <span id="m-count" class="muted"></span>
   </div>
   <div id="mentions"></div>
@@ -826,9 +865,9 @@ function showPatient(id) {
   renderMentions();
 }
 function renderMentions() {
-  var all = D.mentions[cur] || [], g = $('#drugSel').value;
+  var all = D.mentions[cur] || [], g = $('#drugSel').value, src = $('#srcSel').value;
   var shown = all.filter(function (m) {
-    return (!g || m.g === g) && (!WIN || (m.d >= WIN[0] && m.d <= WIN[1]));
+    return (!g || m.g === g) && (!src || (src === 's') === !!m.st) && (!WIN || (m.d >= WIN[0] && m.d <= WIN[1]));
   });
   $('#m-count').innerHTML = esc(shown.length + ' of ' + all.length + ' mentions') +
     (WIN ? ' · ' + esc(WIN[0] + ' to ' + WIN[1]) + ' (the period shown in the plot) ' +
@@ -839,6 +878,10 @@ function renderMentions() {
     return '<div class="mn" id="mn-' + m.i + '" style="border-left-color:' + m.c + '">' +
       '<span class="d">' + esc(m.d) + '</span><b style="color:' + m.c + '">' + esc(m.g) + '</b>' +
       (m.raw && m.raw.toLowerCase() !== m.g.toLowerCase() ? ' <span class="muted">(' + esc(m.raw) + ')</span>' : '') +
+      (m.dz ? ' <span class="dose">' + esc(m.dz) + '</span>' : '') +
+      (m.dp ? ' <span class="tag depot">depot</span>' : '') +
+      ' <span class="tag ' + (m.st ? 'st' : 'nt') + '">' + (m.st ? '&#9632; structured' : '&#9679; clinical text') +
+        (m.src ? ' · ' + esc(m.src) : '') + '</span>' +
       (m.tx ? '<div class="tx">' + hl(m.tx, [m.g, m.raw]) + '</div>' : '') + '</div>';
   }).join('');
   if (shown.length > limit) h += '<p><button id="more">show ' + (shown.length - limit) + ' more</button></p>';
@@ -846,7 +889,7 @@ function renderMentions() {
 }
 function jumpTo(i) {
   var el = document.getElementById('mn-' + i);
-  if (!el) { $('#drugSel').value = ''; limit = 1e9; renderMentions(); el = document.getElementById('mn-' + i); }
+  if (!el) { $('#drugSel').value = ''; $('#srcSel').value = ''; limit = 1e9; renderMentions(); el = document.getElementById('mn-' + i); }
   if (!el) { WIN = null; renderMentions(); el = document.getElementById('mn-' + i); }
   if (el) { el.scrollIntoView({behavior: 'smooth', block: 'center'}); el.classList.add('flash');
             setTimeout(function () { el.classList.remove('flash'); }, 1600); }
@@ -861,6 +904,7 @@ $('#ptSel').addEventListener('change', function () { showPatient(this.value); })
 $('#prev').onclick = function () { navigate(-1); };
 $('#next').onclick = function () { navigate(1); };
 $('#drugSel').addEventListener('change', function () { limit = 400; renderMentions(); });
+$('#srcSel').addEventListener('change', function () { limit = 400; renderMentions(); });
 $('#mentions').addEventListener('click', function (e) { if (e.target.id === 'more') { limit += 400; renderMentions(); } });
 $('#m-count').addEventListener('click', function (e) {
   if (e.target.id === 'all-dates') Plotly.relayout('main-plot', {'xaxis.autorange': true});

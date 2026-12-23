@@ -51,6 +51,7 @@ Useful options:
 | `--plot-sample N`, `--sample-seed` | off | Patients in the viewer: a random sample of N scored patients (for clinician review) |
 | `--plot-n`, `--plot-ids`, `--plot-all` | 50 | Patients in the viewer: the N with the lowest episode F1, plus any brcids you name, or every scored patient |
 | `--no-snippets`, `--snippet-col`, `--snippet-chars` | `snippet`, 1500 | Snippet text in the viewer |
+| `--structured-sources` | `supplementary` | `source_table` values (prefixes) shown as structured records in the viewer |
 | `--date-from / --date-to` | from CONFIG | Passed to the pipeline's date window |
 
 ## What comes from the pipeline
@@ -201,20 +202,31 @@ positive number means the pipeline ends the episode later.
 ## Viewer (`timelines_<pen>.html`)
 
 One page per penalty that opens in any browser and works offline. It shows one
-patient at a time, lowest episode F1 first. Pick a patient from the menu or use
-Prev / Next.
+patient at a time, lowest episode F1 first (or a random sample with `--plot-sample`).
+Pick a patient from the menu or use Prev / Next; after a refresh the page reopens at
+the patient last viewed.
 
 - **Timeline.** One row per drug.
-  - Coloured boxes are pipeline episodes. Hover one for its mentions, purity and max gap;
-    values worth a second look are shown in red.
-  - A red dotted bar marks the largest mention gap inside a pipeline episode, when it is
-    longer than 365 days.
-  - Red vertical lines are the human-annotated episode boundaries, on that drug's row. An
-    end line appears only where `STOP_DATE` was recorded.
-  - Dots are mentions; click one to jump to its snippet.
-- **Episodes.** The pipeline and human-annotated episodes, listed.
-- **Mentions.** Every mention in date order with its snippet, with the drug name
-  highlighted. Filter by drug.
+  - Red bars are the human-annotated episodes: left edge = start, right edge = end;
+    dashed when the annotation has no stop date. They can be corrected (see Clinician review).
+  - Tick **show algorithm episodes** for the pipeline's episodes as thin grey bars under
+    the dots. Hover one for its mentions, purity and max gap; a dotted line marks the
+    largest mention gap inside it when it is longer than 365 days.
+  - Each record is a marker: a **dot** for a mention in clinical text, a **square** for a
+    structured record. Hover for source, dose and depot; click to find it in the list.
+- **Episodes.** The human-annotated episodes with their dates (editable, with an
+  **end unknown** option), and the pipeline's episodes when shown.
+- **Mentions.** Every record in date order with its snippet (drug name highlighted),
+  dose, a **depot** tag, and its source: *structured* or *clinical text*, followed by the
+  `source_table` value. Filter by drug and by source (structured records only / clinical
+  text only). Zoom or pan the timeline to list only the period shown; double-click the
+  plot or press **show all dates** to list everything again.
+
+A record counts as structured when its `source_table` starts with one of
+`--structured-sources` (default `supplementary`, as in the pipeline; any case). When the
+page is built, the script prints how many records each `source_table` value has and how
+it was classified, so check that list and pass your own values if needed, e.g.
+`--structured-sources supplementary prescriptions`.
 
 ## Clinician review
 
