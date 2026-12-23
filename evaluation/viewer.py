@@ -17,7 +17,8 @@ a patient dropdown and Prev / Next navigation.  Per patient:
               4. dots                mentions (colour per drug); click one to
                                      open its snippet
   episodes  pipeline and human-annotated episodes, listed
-  mentions  every mention in date order with its snippet, filterable by drug
+  mentions  every mention in date order with its snippet, filterable by drug;
+            only the period shown in the plot when zoomed in
 
 The page holds clinical text: it is written to evaluation/results/, which git
 ignores, and should not be shared outside the secure environment.
@@ -338,7 +339,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   __SUB__
   <span class="badge">Interactive — zoom · pan · hover</span>
   <br><span style="font-size:12px;color:#777">
-    Red bars are the human annotation; tick "show algorithm episodes" to compare with the algorithm. Click a mention to open its snippet below.
+    Red bars are the human annotation; tick "show algorithm episodes" to compare with the algorithm. Click a mention to open its snippet below; zoom into the plot to list only the mentions of that period.
     To correct the human annotation, enter your initials and see "How to review".
   </span>
 </p>
@@ -517,7 +518,9 @@ function drawPlot() {
   }
 }
 function onRelayout(ev) {
-  if (busy || !ev) return;
+  if (!ev) return;
+  if (setWindow(ev)) return;                         // zoom / pan / double-click: only the time window changed
+  if (busy) return;
   if (ev.shapes) {                                   // a line was drawn, or one was erased
     var fresh = ev.shapes.filter(function (s) { return !s.name; });
     if (fresh.length) return onDraw(fresh[fresh.length - 1]);
@@ -784,9 +787,21 @@ function importCsv(text) {
 }
 
 // ------------------------------------------------------------------ navigation and mentions
+// The mention list follows the time window shown in the plot: zoom or pan to read the
+// snippets of that period only; double-click the plot (or "show all dates") to see all.
+var WIN = null;
+function setWindow(ev) {
+  var a = ev['xaxis.range[0]'], b = ev['xaxis.range[1]'];
+  if (a == null && ev['xaxis.range']) { a = ev['xaxis.range'][0]; b = ev['xaxis.range'][1]; }
+  if (a != null && b != null) { WIN = [iso(a), iso(b)]; }
+  else if (ev['xaxis.autorange']) { WIN = null; }
+  else return false;
+  limit = 400; renderMentions();
+  return true;
+}
 function showPatient(id) {
   id = String(id); if (!D.figs[id]) return;
-  cur = id; limit = 400;
+  cur = id; limit = 400; WIN = null;
   drawPlot();
   $('#ptSel').value = id;
   $('#pt-counter').textContent = 'Patient ' + (ids.indexOf(id) + 1) + ' of ' + ids.length;
@@ -799,8 +814,13 @@ function showPatient(id) {
 }
 function renderMentions() {
   var all = D.mentions[cur] || [], g = $('#drugSel').value;
-  var shown = all.filter(function (m) { return !g || m.g === g; });
-  $('#m-count').textContent = shown.length + ' of ' + all.length + ' mentions' +
+  var shown = all.filter(function (m) {
+    return (!g || m.g === g) && (!WIN || (m.d >= WIN[0] && m.d <= WIN[1]));
+  });
+  $('#m-count').innerHTML = esc(shown.length + ' of ' + all.length + ' mentions') +
+    (WIN ? ' · ' + esc(WIN[0] + ' to ' + WIN[1]) + ' (the period shown in the plot) ' +
+           '<button class="ghost small" id="all-dates">show all dates</button>'
+         : ' · all dates (zoom into the plot to list only that period)') +
     (D.meta.snippets ? '' : ' · snippet text not included in this page');
   var h = shown.slice(0, limit).map(function (m) {
     return '<div class="mn" id="mn-' + m.i + '" style="border-left-color:' + m.c + '">' +
@@ -814,6 +834,7 @@ function renderMentions() {
 function jumpTo(i) {
   var el = document.getElementById('mn-' + i);
   if (!el) { $('#drugSel').value = ''; limit = 1e9; renderMentions(); el = document.getElementById('mn-' + i); }
+  if (!el) { WIN = null; renderMentions(); el = document.getElementById('mn-' + i); }
   if (el) { el.scrollIntoView({behavior: 'smooth', block: 'center'}); el.classList.add('flash');
             setTimeout(function () { el.classList.remove('flash'); }, 1600); }
 }
@@ -828,6 +849,9 @@ $('#prev').onclick = function () { navigate(-1); };
 $('#next').onclick = function () { navigate(1); };
 $('#drugSel').addEventListener('change', function () { limit = 400; renderMentions(); });
 $('#mentions').addEventListener('click', function (e) { if (e.target.id === 'more') { limit += 400; renderMentions(); } });
+$('#m-count').addEventListener('click', function (e) {
+  if (e.target.id === 'all-dates') Plotly.relayout('main-plot', {'xaxis.autorange': true});
+});
 $('#m-move').onclick = function () { setMode('move'); };
 $('#m-add').onclick = function () { if (!needWho()) setMode('add'); };
 $('#pt-reset').onclick = function () {
